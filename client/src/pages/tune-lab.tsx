@@ -15,13 +15,16 @@ import {
   Download,
   Gauge,
   HardDrive,
+  History,
   Info,
   Layers,
   Loader2,
   MapPin,
+  MessageSquarePlus,
   Play,
   Plus,
   RefreshCcw,
+  RotateCcw,
   Save,
   Settings,
   Shield,
@@ -29,10 +32,12 @@ import {
   Sparkles,
   Square,
   Thermometer,
+  Trash2,
   Upload,
   Wifi,
   WifiOff,
   Wrench,
+  X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -54,6 +59,11 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Progress } from "@/components/ui/progress";
 import { Toaster } from "sonner";
 import { toast } from "sonner";
 import {
@@ -65,6 +75,7 @@ import {
   useBackups,
   useCreateBackup,
   useMaintenanceLogs,
+  useCreateMaintenanceLog,
   useUpdateMaintenanceLog,
   useDeviceConnections,
   useUpdateDeviceConnection,
@@ -74,7 +85,7 @@ import {
 } from "@/hooks/use-api";
 import { isBtAvailable, scanAndConnect, disconnect as btDisconnect, parseAracerFrame, type BtDevice, type BtStatus } from "@/lib/bluetooth";
 import { connectWs, sendWsMessage, type WifiLink, type WsStatus } from "@/lib/wifi-socket";
-import type { EcuProfile, MaintenanceLog, DeviceConnection, TuneSession } from "@shared/schema";
+import type { EcuProfile, MaintenanceLog, DeviceConnection, TuneSession, TuneBackup } from "@shared/schema";
 
 type TelemetryPoint = {
   t: number;
@@ -317,7 +328,87 @@ function EcuInfoPanel({ profile }: { profile: EcuProfile }) {
   );
 }
 
-function MaintenancePanel({ logs, onComplete }: { logs: MaintenanceLog[]; onComplete: (id: number) => void }) {
+function AddMaintenanceDialog({ open, onOpenChange, onAdd }: { open: boolean; onOpenChange: (v: boolean) => void; onAdd: (data: { title: string; description: string; category: string; priority: string; mileage: number | null }) => void }) {
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [category, setCategory] = useState("engine");
+  const [priority, setPriority] = useState("normal");
+  const [mileage, setMileage] = useState("");
+
+  const handleSubmit = () => {
+    if (!title.trim()) { toast("Title is required"); return; }
+    onAdd({ title: title.trim(), description: description.trim(), category, priority, mileage: mileage ? parseInt(mileage) : null });
+    setTitle(""); setDescription(""); setCategory("engine"); setPriority("normal"); setMileage("");
+    onOpenChange(false);
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="glass border-card-border">
+        <DialogHeader>
+          <DialogTitle className="font-display">Add Maintenance Item</DialogTitle>
+          <DialogDescription>Track a new maintenance task for your ECU or vehicle.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4 py-2">
+          <div className="space-y-2">
+            <Label htmlFor="maint-title">Title</Label>
+            <Input id="maint-title" data-testid="input-maint-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Chain adjustment" />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="maint-desc">Description</Label>
+            <Textarea id="maint-desc" data-testid="input-maint-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional details..." rows={2} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-2">
+              <Label>Category</Label>
+              <Select value={category} onValueChange={setCategory}>
+                <SelectTrigger data-testid="select-maint-category"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="engine">Engine</SelectItem>
+                  <SelectItem value="air-filter">Air Filter</SelectItem>
+                  <SelectItem value="spark-plug">Spark Plug</SelectItem>
+                  <SelectItem value="coolant">Coolant</SelectItem>
+                  <SelectItem value="ecu">ECU</SelectItem>
+                  <SelectItem value="chain">Chain/Sprocket</SelectItem>
+                  <SelectItem value="brakes">Brakes</SelectItem>
+                  <SelectItem value="tires">Tires</SelectItem>
+                  <SelectItem value="other">Other</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label>Priority</Label>
+              <Select value={priority} onValueChange={setPriority}>
+                <SelectTrigger data-testid="select-maint-priority"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="normal">Normal</SelectItem>
+                  <SelectItem value="high">High</SelectItem>
+                  <SelectItem value="critical">Critical</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="maint-mileage">Mileage (km, optional)</Label>
+            <Input id="maint-mileage" data-testid="input-maint-mileage" type="number" value={mileage} onChange={(e) => setMileage(e.target.value)} placeholder="e.g. 12500" />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => onOpenChange(false)} data-testid="button-maint-cancel">Cancel</Button>
+          <Button onClick={handleSubmit} data-testid="button-maint-submit" className="ring-glow"><Plus className="mr-2 h-4 w-4" />Add item</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function MaintenancePanel({ logs, onComplete, onAddClick }: { logs: MaintenanceLog[]; onComplete: (id: number) => void; onAddClick: () => void }) {
+  const [showCompleted, setShowCompleted] = useState(false);
+  const pending = logs.filter((m) => m.status !== "completed");
+  const completed = logs.filter((m) => m.status === "completed");
+  const displayed = showCompleted ? logs : pending;
+  const completionPct = logs.length > 0 ? Math.round((completed.length / logs.length) * 100) : 0;
+
   const priorityColor = (p: string) => {
     if (p === "high") return "text-[hsl(var(--chart-4))]";
     if (p === "critical") return "text-[hsl(var(--destructive))]";
@@ -326,31 +417,61 @@ function MaintenancePanel({ logs, onComplete }: { logs: MaintenanceLog[]; onComp
 
   return (
     <Card className="glass rounded-2xl p-4">
-      <div className="flex items-center gap-2 mb-3">
-        <Wrench className="h-4 w-4 text-[hsl(var(--primary))]" />
-        <div className="font-display text-sm" data-testid="text-maintenance-title">Maintenance & Performance</div>
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <Wrench className="h-4 w-4 text-[hsl(var(--primary))]" />
+          <div className="font-display text-sm" data-testid="text-maintenance-title">Maintenance & Performance</div>
+          <Badge className="border border-card-border bg-secondary text-xs">{pending.length} pending</Badge>
+        </div>
+        <Button data-testid="button-add-maintenance" variant="secondary" size="sm" onClick={onAddClick}>
+          <Plus className="mr-1 h-3.5 w-3.5" />Add
+        </Button>
       </div>
 
-      <div className="space-y-2">
-        {logs.map((m) => (
-          <div key={m.id} className="flex items-start gap-3 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid={`row-maintenance-${m.id}`}>
-            <div className="flex-1">
-              <div className="flex items-center gap-2">
-                <span className={`text-xs font-medium ${priorityColor(m.priority)}`}>{m.priority.toUpperCase()}</span>
-                <span className="font-display text-sm">{m.title}</span>
-                {m.status === "completed" && <Check className="h-3.5 w-3.5 text-[hsl(var(--chart-3))]" />}
-              </div>
-              {m.description && <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{m.description}</div>}
-              <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Category: {m.category}</div>
-            </div>
-            {m.status !== "completed" && (
-              <Button data-testid={`button-complete-maintenance-${m.id}`} variant="secondary" size="sm" onClick={() => onComplete(m.id)}>
-                <Check className="mr-1 h-3.5 w-3.5" />Done
-              </Button>
-            )}
+      {logs.length > 0 && (
+        <div className="mb-3 space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-[hsl(var(--muted-foreground))]">
+            <span>{completed.length} of {logs.length} completed</span>
+            <span>{completionPct}%</span>
           </div>
-        ))}
-        {logs.length === 0 && <div className="py-6 text-center text-sm text-[hsl(var(--muted-foreground))]">No maintenance items yet.</div>}
+          <Progress value={completionPct} className="h-1.5" data-testid="progress-maintenance" />
+        </div>
+      )}
+
+      {logs.length > 1 && completed.length > 0 && (
+        <div className="mb-3 flex items-center gap-2">
+          <Button variant="ghost" size="sm" onClick={() => setShowCompleted(!showCompleted)} data-testid="button-toggle-completed" className="text-xs">
+            {showCompleted ? "Hide completed" : `Show completed (${completed.length})`}
+          </Button>
+        </div>
+      )}
+
+      <div className="space-y-2">
+        <AnimatePresence initial={false}>
+          {displayed.map((m) => (
+            <motion.div key={m.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} transition={{ duration: 0.2 }} className={`flex items-start gap-3 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3 ${m.status === "completed" ? "opacity-60" : ""}`} data-testid={`row-maintenance-${m.id}`}>
+              <div className="flex-1">
+                <div className="flex items-center gap-2">
+                  <span className={`text-xs font-medium ${priorityColor(m.priority)}`}>{m.priority.toUpperCase()}</span>
+                  <span className={`font-display text-sm ${m.status === "completed" ? "line-through" : ""}`}>{m.title}</span>
+                  {m.status === "completed" && <Check className="h-3.5 w-3.5 text-[hsl(var(--chart-3))]" />}
+                </div>
+                {m.description && <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{m.description}</div>}
+                <div className="mt-1 flex items-center gap-3 text-xs text-[hsl(var(--muted-foreground))]">
+                  <span>Category: {m.category}</span>
+                  {m.mileage && <span>@ {m.mileage.toLocaleString()} km</span>}
+                  {m.completedAt && <span>Done: {new Date(m.completedAt).toLocaleDateString()}</span>}
+                </div>
+              </div>
+              {m.status !== "completed" && (
+                <Button data-testid={`button-complete-maintenance-${m.id}`} variant="secondary" size="sm" onClick={() => onComplete(m.id)}>
+                  <Check className="mr-1 h-3.5 w-3.5" />Done
+                </Button>
+              )}
+            </motion.div>
+          ))}
+        </AnimatePresence>
+        {displayed.length === 0 && <div className="py-6 text-center text-sm text-[hsl(var(--muted-foreground))]">{showCompleted ? "No maintenance items yet." : "All caught up! No pending items."}</div>}
       </div>
     </Card>
   );
@@ -476,6 +597,7 @@ export default function TuneLab() {
   const createSession = useCreateSession();
   const updateSession = useUpdateSession();
   const createBackup = useCreateBackup();
+  const createMaintenance = useCreateMaintenanceLog();
   const updateMaintenance = useUpdateMaintenanceLog();
   const updateConnection = useUpdateDeviceConnection();
   const createTelemetryLog = useCreateTelemetryLog();
@@ -490,6 +612,9 @@ export default function TuneLab() {
   const [streaming, setStreaming] = useState(false);
   const [series, setSeries] = useState<TelemetryPoint[]>(() => buildInitialSeries());
   const [autoBackup, setAutoBackup] = useState(true);
+  const [showAddMaintenance, setShowAddMaintenance] = useState(false);
+  const [confirmRestore, setConfirmRestore] = useState<{ type: "backup"; backup: TuneBackup } | { type: "session"; session: TuneSession } | null>(null);
+  const [noteInput, setNoteInput] = useState("");
 
   const presets = useMemo(() => makePresets(), []);
   const [selectedPresetId, setSelectedPresetId] = useState("balanced");
@@ -656,13 +781,8 @@ export default function TuneLab() {
     toast("Backup created", { description: "Tune snapshot saved to database." });
   }, [profileId, afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect, sessionNotes]);
 
-  const onRestore = useCallback(() => {
-    if (!backupsData || backupsData.length === 0) {
-      toast("No backups", { description: "Create a backup first." });
-      return;
-    }
-    const latest = backupsData[0];
-    const snap = latest.snapshot as any;
+  const restoreFromBackup = useCallback((backup: TuneBackup) => {
+    const snap = backup.snapshot as any;
     if (snap) {
       setAfrCruise(snap.afrCruise ?? 14.7);
       setAfrWot(snap.afrWot ?? 12.8);
@@ -671,9 +791,50 @@ export default function TuneLab() {
       setRevLimit(snap.revLimit ?? 10200);
       setTempProtect(snap.tempProtect ?? 0.6);
       if (snap.notes) setSessionNotes(snap.notes);
-      toast("Restored", { description: `Recovered backup: ${latest.label}` });
+      toast("Restored", { description: `Recovered backup: ${backup.label}` });
     }
+  }, []);
+
+  const restoreFromSession = useCallback((session: TuneSession) => {
+    setAfrCruise(session.afrCruise);
+    setAfrWot(session.afrWot);
+    setIgnTrim(session.ignTrim);
+    setFuelTrim(session.fuelTrim);
+    setRevLimit(session.revLimit);
+    setTempProtect(session.tempProtect);
+    if (session.notes) setSessionNotes(session.notes);
+    if (session.preset) setSelectedPresetId(session.preset);
+    toast("Session loaded", { description: `Loaded: ${session.name}` });
+  }, []);
+
+  const onRestore = useCallback(() => {
+    if (!backupsData || backupsData.length === 0) {
+      toast("No backups", { description: "Create a backup first." });
+      return;
+    }
+    setConfirmRestore({ type: "backup", backup: backupsData[0] });
   }, [backupsData]);
+
+  const handleConfirmRestore = useCallback(() => {
+    if (!confirmRestore) return;
+    if (confirmRestore.type === "backup") restoreFromBackup(confirmRestore.backup);
+    else restoreFromSession(confirmRestore.session);
+    setConfirmRestore(null);
+  }, [confirmRestore, restoreFromBackup, restoreFromSession]);
+
+  const onAddMaintenanceItem = useCallback((data: { title: string; description: string; category: string; priority: string; mileage: number | null }) => {
+    if (!profileId) return;
+    createMaintenance.mutate({ profileId, ...data, status: "pending" });
+    toast("Maintenance item added", { description: data.title });
+  }, [profileId]);
+
+  const addNote = useCallback(() => {
+    const text = noteInput.trim();
+    if (!text) return;
+    setSessionNotes((n) => [text, ...n].slice(0, 20));
+    setNoteInput("");
+    toast("Note added");
+  }, [noteInput]);
 
   const onExport = () => {
     const blob = new Blob([JSON.stringify({ staged: { afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect }, profileName: profile?.name, notes: sessionNotes, profile }, null, 2)], { type: "application/json" });
@@ -786,6 +947,30 @@ export default function TuneLab() {
     <div className="min-h-screen bg-grid">
       <Toaster position="bottom-right" theme="dark" />
       <input ref={importInputRef} type="file" accept="application/json" className="hidden" data-testid="input-import-file" onChange={(e) => onFilePicked(e.target.files?.item(0) ?? null)} />
+
+      <AddMaintenanceDialog open={showAddMaintenance} onOpenChange={setShowAddMaintenance} onAdd={onAddMaintenanceItem} />
+
+      <AlertDialog open={confirmRestore !== null} onOpenChange={(v) => { if (!v) setConfirmRestore(null); }}>
+        <AlertDialogContent className="glass border-card-border">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="font-display">Confirm restore</AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmRestore?.type === "backup"
+                ? `This will replace your current staged tune with backup "${confirmRestore.backup.label}". Your current settings will be overwritten.`
+                : confirmRestore?.type === "session"
+                  ? `This will load session "${confirmRestore.session.name}" and overwrite your current staged tune settings.`
+                  : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel data-testid="button-cancel-restore">Cancel</AlertDialogCancel>
+            <AlertDialogAction data-testid="button-confirm-restore" onClick={handleConfirmRestore}>
+              <RotateCcw className="mr-2 h-4 w-4" />Restore
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <div className="bg-aurora">
         <div className="mx-auto max-w-7xl px-4 py-10 md:px-6 md:py-12">
           {/* Header */}
@@ -889,7 +1074,7 @@ export default function TuneLab() {
 
               {/* ECU profile info + maintenance */}
               {profile && <EcuInfoPanel profile={profile} />}
-              {maintenanceData && <MaintenancePanel logs={maintenanceData} onComplete={onCompleteMaintenance} />}
+              {maintenanceData && <MaintenancePanel logs={maintenanceData} onComplete={onCompleteMaintenance} onAddClick={() => setShowAddMaintenance(true)} />}
             </div>
 
             {/* Right panel */}
@@ -964,15 +1149,22 @@ export default function TuneLab() {
                   {/* Session history */}
                   {sessions && sessions.length > 0 && (
                     <Card className="glass rounded-2xl p-4 mt-4">
-                      <div className="flex items-center gap-2 mb-3"><Clock className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session history</div></div>
+                      <div className="flex items-center gap-2 mb-3"><History className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session history</div></div>
                       <div className="space-y-2">
-                        {sessions.slice(0, 5).map((s) => (
+                        {sessions.slice(0, 8).map((s) => (
                           <div key={s.id} className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-session-${s.id}`}>
-                            <div>
-                              <div className="text-foreground">{s.name}</div>
-                              <div className="text-xs text-[hsl(var(--muted-foreground))]">Preset: {s.preset ?? "custom"} | AFR WOT: {s.afrWot}</div>
+                            <div className="flex-1 min-w-0">
+                              <div className="text-foreground truncate">{s.name}</div>
+                              <div className="text-xs text-[hsl(var(--muted-foreground))]">
+                                {s.preset ?? "custom"} | AFR {s.afrWot} | Ign {s.ignTrim >= 0 ? `+${s.ignTrim}` : s.ignTrim}° | Fuel {s.fuelTrim >= 0 ? `+${s.fuelTrim}` : s.fuelTrim}%
+                              </div>
                             </div>
-                            <Badge className="border border-card-border bg-secondary text-xs">{s.status}</Badge>
+                            <div className="flex items-center gap-2">
+                              <Button data-testid={`button-load-session-${s.id}`} variant="ghost" size="sm" onClick={() => setConfirmRestore({ type: "session", session: s })} className="text-xs">
+                                <RotateCcw className="mr-1 h-3 w-3" />Load
+                              </Button>
+                              <Badge className="border border-card-border bg-secondary text-xs">{s.status}</Badge>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -1037,25 +1229,42 @@ export default function TuneLab() {
                   </Card>
 
                   <Card className="glass rounded-2xl p-4">
-                    <div className="flex items-center gap-2 mb-3"><Activity className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session notes</div></div>
-                    <div className="space-y-2">
+                    <div className="flex items-center gap-2 mb-3"><MessageSquarePlus className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session notes</div></div>
+                    <div className="flex gap-2 mb-3">
+                      <Input data-testid="input-add-note" value={noteInput} onChange={(e) => setNoteInput(e.target.value)} placeholder="Add a note..." className="flex-1" onKeyDown={(e) => { if (e.key === "Enter") addNote(); }} />
+                      <Button data-testid="button-add-note" variant="secondary" size="sm" onClick={addNote} disabled={!noteInput.trim()}>
+                        <Plus className="mr-1 h-3.5 w-3.5" />Add
+                      </Button>
+                    </div>
+                    <div className="space-y-2 max-h-[280px] overflow-y-auto">
                       <AnimatePresence initial={false}>
                         {sessionNotes.map((n, i) => (
-                          <motion.div key={`${n}-${i}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.2 }} className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`text-note-${i}`}>{n}</motion.div>
+                          <motion.div key={`${n}-${i}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.2 }} className="group flex items-start gap-2 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`text-note-${i}`}>
+                            <span className="flex-1">{n}</span>
+                            <button type="button" onClick={() => setSessionNotes((notes) => notes.filter((_, idx) => idx !== i))} className="opacity-0 group-hover:opacity-100 transition-opacity text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]" data-testid={`button-delete-note-${i}`}>
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </motion.div>
                         ))}
                       </AnimatePresence>
+                      {sessionNotes.length === 0 && <div className="py-4 text-center text-xs text-[hsl(var(--muted-foreground))]">No notes yet. Add one above.</div>}
                     </div>
                   </Card>
 
                   {/* Backup history */}
                   {backupsData && backupsData.length > 0 && (
                     <Card className="glass rounded-2xl p-4">
-                      <div className="flex items-center gap-2 mb-3"><Clock className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Backup history</div></div>
-                      <div className="space-y-2">
-                        {backupsData.slice(0, 5).map((b) => (
-                          <div key={b.id} className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-backup-${b.id}`}>
-                            <div className="text-foreground">{b.label}</div>
-                            <div className="text-xs text-[hsl(var(--muted-foreground))]">{b.createdAt ? new Date(b.createdAt).toLocaleString() : "—"}</div>
+                      <div className="flex items-center gap-2 mb-3"><Clock className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Backup history ({backupsData.length})</div></div>
+                      <div className="space-y-2 max-h-[300px] overflow-y-auto">
+                        {backupsData.slice(0, 10).map((b) => (
+                          <div key={b.id} className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-backup-${b.id}`}>
+                            <div className="flex-1 min-w-0">
+                              <div className="text-foreground truncate">{b.label}</div>
+                              <div className="text-xs text-[hsl(var(--muted-foreground))]">{b.createdAt ? new Date(b.createdAt).toLocaleString() : "—"}</div>
+                            </div>
+                            <Button data-testid={`button-restore-backup-${b.id}`} variant="ghost" size="sm" onClick={() => setConfirmRestore({ type: "backup", backup: b })} className="text-xs shrink-0">
+                              <RotateCcw className="mr-1 h-3 w-3" />Restore
+                            </Button>
                           </div>
                         ))}
                       </div>

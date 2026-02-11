@@ -12,6 +12,17 @@ import {
   insertPerformanceMetricSchema,
 } from "@shared/schema";
 
+function coerceDates(obj: Record<string, any>, keys: string[]): Record<string, any> {
+  const result = { ...obj };
+  for (const key of keys) {
+    if (key in result && result[key] !== null && result[key] !== undefined) {
+      const d = new Date(result[key]);
+      result[key] = isNaN(d.getTime()) ? null : d;
+    }
+  }
+  return result;
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express,
@@ -113,7 +124,8 @@ export async function registerRoutes(
   });
 
   app.patch("/api/maintenance/:id", async (req, res) => {
-    const row = await storage.updateMaintenanceLog(Number(req.params.id), req.body);
+    const body = coerceDates(req.body, ["completedAt", "dueAt"]);
+    const row = await storage.updateMaintenanceLog(Number(req.params.id), body);
     if (!row) return res.status(404).json({ message: "Maintenance log not found" });
     res.json(row);
   });
@@ -132,7 +144,8 @@ export async function registerRoutes(
   });
 
   app.patch("/api/connections/:id", async (req, res) => {
-    const row = await storage.updateDeviceConnection(Number(req.params.id), req.body);
+    const body = coerceDates(req.body, ["lastConnectedAt"]);
+    const row = await storage.updateDeviceConnection(Number(req.params.id), body);
     if (!row) return res.status(404).json({ message: "Connection not found" });
     res.json(row);
   });
