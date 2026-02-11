@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   BadgeCheck,
   Bluetooth,
+  BluetoothSearching,
   Bolt,
   Car,
+  Check,
+  ChevronRight,
+  Clock,
   CloudSun,
   Cpu,
   Download,
@@ -16,15 +20,18 @@ import {
   Loader2,
   MapPin,
   Play,
+  Plus,
   RefreshCcw,
   Save,
   Settings,
   Shield,
   Signal,
   Sparkles,
+  Square,
   Thermometer,
   Upload,
   Wifi,
+  WifiOff,
   Wrench,
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
@@ -47,7 +54,27 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Toaster } from "sonner";
 import { toast } from "sonner";
+import {
+  useSeed,
+  useProfiles,
+  useTuneSessions,
+  useCreateSession,
+  useUpdateSession,
+  useBackups,
+  useCreateBackup,
+  useMaintenanceLogs,
+  useUpdateMaintenanceLog,
+  useDeviceConnections,
+  useUpdateDeviceConnection,
+  useCreateTelemetryLog,
+  usePerformanceMetrics,
+  useCreatePerformanceMetric,
+} from "@/hooks/use-api";
+import { isBtAvailable, scanAndConnect, disconnect as btDisconnect, parseAracerFrame, type BtDevice, type BtStatus } from "@/lib/bluetooth";
+import { connectWs, sendWsMessage, type WifiLink, type WsStatus } from "@/lib/wifi-socket";
+import type { EcuProfile, MaintenanceLog, DeviceConnection, TuneSession } from "@shared/schema";
 
 type TelemetryPoint = {
   t: number;
@@ -68,16 +95,9 @@ type TelemetryPoint = {
 type Preset = {
   id: string;
   name: string;
-  intent: "reliability" | "balanced" | "performance" | "wet" | "hot" | "cold";
+  intent: string;
   summary: string;
-  targets: {
-    afrCruise: number;
-    afrWot: number;
-    ignTrim: number;
-    fuelTrim: number;
-    revLimit: number;
-    tempProtect: number;
-  };
+  targets: { afrCruise: number; afrWot: number; ignTrim: number; fuelTrim: number; revLimit: number; tempProtect: number };
 };
 
 type Issue = {
@@ -89,228 +109,70 @@ type Issue = {
   suggestedAction: string;
 };
 
-function clamp(n: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, n));
-}
-
-function fmt(n: number, digits = 0) {
-  return n.toFixed(digits);
-}
-
+function clamp(n: number, min: number, max: number) { return Math.max(min, Math.min(max, n)); }
+function fmt(n: number, d = 0) { return n.toFixed(d); }
 function seededNoise(seed: number) {
   let s = seed % 2147483647;
   if (s <= 0) s += 2147483646;
   return () => (s = (s * 16807) % 2147483647) / 2147483647;
 }
 
-function buildInitialSeries() {
+function buildInitialSeries(): TelemetryPoint[] {
   const rand = seededNoise(42);
   const base: TelemetryPoint[] = [];
-  let rpm = 1800;
-  let tps = 6;
-  let map = 38;
-  let iat = 32;
-  let ect = 74;
-  let afr = 14.6;
-  let ign = 16;
-  let inj = 3.2;
-  let vbat = 13.9;
-  let gear = 3;
-  let wheelKph = 42;
-  let slipPct = 1.2;
-
+  let rpm = 1800, tps = 6, map = 38, iat = 32, ect = 74, afr = 14.6, ign = 16, inj = 3.2, vbat = 13.9, gear = 3, wheelKph = 42, slipPct = 1.2;
   for (let t = 0; t < 140; t++) {
     const pulse = Math.sin(t / 7) * 0.6 + Math.sin(t / 19) * 0.25;
     const accel = Math.max(0, Math.sin(t / 13) * 0.8);
-
     rpm = clamp(rpm + pulse * 120 + accel * 220 + (rand() - 0.5) * 55, 1200, 9800);
     tps = clamp(tps + accel * 8 + pulse * 2 + (rand() - 0.5) * 1.2, 0, 100);
     map = clamp(map + accel * 18 + pulse * 4 + (rand() - 0.5) * 1.5, 20, 105);
-
     wheelKph = clamp(wheelKph + accel * 3.2 + (rand() - 0.5) * 0.8, 0, 160);
-    if (wheelKph < 12) gear = 1;
-    else if (wheelKph < 28) gear = 2;
-    else if (wheelKph < 52) gear = 3;
-    else if (wheelKph < 78) gear = 4;
-    else gear = 5;
-
+    gear = wheelKph < 12 ? 1 : wheelKph < 28 ? 2 : wheelKph < 52 ? 3 : wheelKph < 78 ? 4 : 5;
     ect = clamp(ect + accel * 0.18 + (rand() - 0.5) * 0.05, 55, 108);
     iat = clamp(iat + accel * 0.22 + (rand() - 0.5) * 0.2, 10, 72);
-
-    const leanUnderLoad = accel > 0.55 ? 0.55 : 0;
-    afr = clamp(14.7 - accel * 2.0 + pulse * 0.12 + (rand() - 0.5) * 0.08 + leanUnderLoad, 11.2, 16.2);
-
+    const lean = accel > 0.55 ? 0.55 : 0;
+    afr = clamp(14.7 - accel * 2 + pulse * 0.12 + (rand() - 0.5) * 0.08 + lean, 11.2, 16.2);
     ign = clamp(18 - accel * 6 + pulse * 0.7 + (rand() - 0.5) * 0.35, 6, 36);
     inj = clamp(3.1 + accel * 3.2 + pulse * 0.2 + (rand() - 0.5) * 0.15, 1.8, 12);
     vbat = clamp(13.9 + pulse * 0.05 + (rand() - 0.5) * 0.06, 12.1, 14.8);
-
     slipPct = clamp(slipPct + accel * 0.85 + (rand() - 0.5) * 0.4, 0, 14);
-
-    base.push({
-      t,
-      rpm,
-      tps,
-      map,
-      iat,
-      ect,
-      afr,
-      ign,
-      inj,
-      vbat,
-      gear,
-      wheelKph,
-      slipPct,
-    });
+    base.push({ t, rpm, tps, map, iat, ect, afr, ign, inj, vbat, gear, wheelKph, slipPct });
   }
-
   return base;
 }
 
 function computeIssues(series: TelemetryPoint[]): Issue[] {
   const last = series[series.length - 1];
-  const window = series.slice(-28);
-  const afrWot = window.filter((p) => p.tps > 60);
-  const afrLeanCount = afrWot.filter((p) => p.afr > 13.2).length;
-  const afrRichCount = afrWot.filter((p) => p.afr < 11.6).length;
-
-  const ectMax = Math.max(...window.map((p) => p.ect));
-  const iatMax = Math.max(...window.map((p) => p.iat));
-  const vbatMin = Math.min(...window.map((p) => p.vbat));
-  const slipMax = Math.max(...window.map((p) => p.slipPct));
-
+  const win = series.slice(-28);
+  const wot = win.filter((p) => p.tps > 60);
+  const lean = wot.filter((p) => p.afr > 13.2).length;
+  const rich = wot.filter((p) => p.afr < 11.6).length;
+  const ectMax = Math.max(...win.map((p) => p.ect));
+  const iatMax = Math.max(...win.map((p) => p.iat));
+  const vbatMin = Math.min(...win.map((p) => p.vbat));
+  const slipMax = Math.max(...win.map((p) => p.slipPct));
   const issues: Issue[] = [];
 
-  if (afrLeanCount >= 6) {
-    issues.push({
-      id: "afr-lean-load",
-      severity: "critical",
-      title: "Lean under load detected",
-      detail: "AFR is trending lean during high TPS windows. This can increase EGT and knock risk.",
-      evidence: `Last: AFR ${fmt(last.afr, 2)} | WOT lean points: ${afrLeanCount}/${afrWot.length}`,
-      suggestedAction: "Add fuel in the affected load cells (small steps), verify fuel pressure, and reduce ignition advance in the same region until stable.",
-    });
-  } else if (afrRichCount >= 7) {
-    issues.push({
-      id: "afr-rich-load",
-      severity: "warn",
-      title: "Rich under load",
-      detail: "AFR is on the rich side at high TPS. This can reduce power and wash oil film over time.",
-      evidence: `WOT rich points: ${afrRichCount}/${afrWot.length}`,
-      suggestedAction: "Reduce fuel slightly in high TPS/high MAP cells, monitor ECT/IAT and smooth transitions.",
-    });
-  }
-
-  if (ectMax > 103) {
-    issues.push({
-      id: "ect-high",
-      severity: "critical",
-      title: "Coolant temperature high",
-      detail: "ECT exceeded the safe threshold in the recent window. Prioritize protection and reduce load.",
-      evidence: `Recent max ECT: ${fmt(ectMax, 1)}°C`,
-      suggestedAction: "Enable temperature-based torque/ignition protection, verify cooling system, and consider a conservative ignition trim until temps normalize.",
-    });
-  } else if (ectMax > 96) {
-    issues.push({
-      id: "ect-warm",
-      severity: "warn",
-      title: "Coolant temperature rising",
-      detail: "ECT is trending warm. Not critical yet, but consider protective strategies.",
-      evidence: `Recent max ECT: ${fmt(ectMax, 1)}°C`,
-      suggestedAction: "Add a soft temp protection ramp and avoid long pulls until stable.",
-    });
-  }
-
-  if (iatMax > 58) {
-    issues.push({
-      id: "iat-high",
-      severity: "warn",
-      title: "Intake air temperature high",
-      detail: "IAT has reached levels where knock margin typically drops.",
-      evidence: `Recent max IAT: ${fmt(iatMax, 1)}°C`,
-      suggestedAction: "Use IAT-based ignition correction and verify airflow/heat soak; consider richer targets at peak IAT.",
-    });
-  }
-
-  if (vbatMin < 12.6) {
-    issues.push({
-      id: "vbat-low",
-      severity: "warn",
-      title: "Battery/charging voltage low",
-      detail: "Low voltage can affect injector deadtime and coil energy, impacting fueling and spark stability.",
-      evidence: `Recent min VBAT: ${fmt(vbatMin, 2)}V`,
-      suggestedAction: "Check charging system, grounds, and compensate injector deadtime if supported.",
-    });
-  }
-
-  if (slipMax > 8.5) {
-    issues.push({
-      id: "slip-high",
-      severity: "info",
-      title: "Wheel slip observed",
-      detail: "Slip spikes can distort acceleration-based learning and mislead tuning decisions.",
-      evidence: `Recent max slip: ${fmt(slipMax, 1)}%`,
-      suggestedAction: "Filter learning during slip events and validate tuning on consistent traction surfaces.",
-    });
-  }
-
-  if (issues.length === 0) {
-    issues.push({
-      id: "stable",
-      severity: "info",
-      title: "Signals look stable",
-      detail: "No high-risk patterns detected in the last window.",
-      evidence: `ECT ${fmt(last.ect, 1)}°C | IAT ${fmt(last.iat, 1)}°C | AFR ${fmt(last.afr, 2)}`,
-      suggestedAction: "Continue logging a few more pulls, then refine small areas (smoothing, transient response) rather than big swings.",
-    });
-  }
-
+  if (lean >= 6) issues.push({ id: "afr-lean-load", severity: "critical", title: "Lean under load detected", detail: "AFR trending lean during high TPS. Risk of elevated EGT and knock.", evidence: `AFR ${fmt(last.afr, 2)} | WOT lean: ${lean}/${wot.length}`, suggestedAction: "Add fuel in affected load cells, verify fuel pressure, reduce ignition advance." });
+  else if (rich >= 7) issues.push({ id: "afr-rich-load", severity: "warn", title: "Rich under load", detail: "AFR is on the rich side at high TPS. May reduce power and wash oil film.", evidence: `WOT rich: ${rich}/${wot.length}`, suggestedAction: "Reduce fuel slightly in high TPS/MAP cells, monitor ECT/IAT." });
+  if (ectMax > 103) issues.push({ id: "ect-high", severity: "critical", title: "Coolant temperature high", detail: "ECT exceeded safe threshold. Prioritize protection.", evidence: `Max ECT: ${fmt(ectMax, 1)}°C`, suggestedAction: "Enable temp-based ignition protection, verify cooling system." });
+  else if (ectMax > 96) issues.push({ id: "ect-warm", severity: "warn", title: "Coolant temperature rising", detail: "ECT trending warm.", evidence: `Max ECT: ${fmt(ectMax, 1)}°C`, suggestedAction: "Add soft temp protection ramp." });
+  if (iatMax > 58) issues.push({ id: "iat-high", severity: "warn", title: "Intake air temp high", detail: "IAT reaching levels where knock margin drops.", evidence: `Max IAT: ${fmt(iatMax, 1)}°C`, suggestedAction: "Use IAT-based ignition correction, consider richer targets." });
+  if (vbatMin < 12.6) issues.push({ id: "vbat-low", severity: "warn", title: "Battery voltage low", detail: "Low voltage affects injector deadtime and coil energy.", evidence: `Min VBAT: ${fmt(vbatMin, 2)}V`, suggestedAction: "Check charging system and compensate injector deadtime." });
+  if (slipMax > 8.5) issues.push({ id: "slip-high", severity: "info", title: "Wheel slip observed", detail: "Slip spikes can distort acceleration-based learning.", evidence: `Max slip: ${fmt(slipMax, 1)}%`, suggestedAction: "Filter learning during slip events." });
+  if (issues.length === 0) issues.push({ id: "stable", severity: "info", title: "Signals look stable", detail: "No high-risk patterns detected.", evidence: `ECT ${fmt(last.ect, 1)}°C | IAT ${fmt(last.iat, 1)}°C | AFR ${fmt(last.afr, 2)}`, suggestedAction: "Continue logging and refine small areas." });
   return issues;
 }
 
 function makePresets(): Preset[] {
   return [
-    {
-      id: "reliability",
-      name: "Reliability / Daily",
-      intent: "reliability",
-      summary: "Conservative ignition, richer WOT targets, stronger temp protection.",
-      targets: { afrCruise: 14.5, afrWot: 12.4, ignTrim: -1, fuelTrim: +2, revLimit: 9800, tempProtect: 1 },
-    },
-    {
-      id: "balanced",
-      name: "Balanced",
-      intent: "balanced",
-      summary: "Smooth drivability, moderate WOT enrichment, mild protection ramps.",
-      targets: { afrCruise: 14.7, afrWot: 12.8, ignTrim: 0, fuelTrim: 0, revLimit: 10200, tempProtect: 0.6 },
-    },
-    {
-      id: "performance",
-      name: "Performance (track)",
-      intent: "performance",
-      summary: "Sharper response and higher limits; requires good fuel + cooling.",
-      targets: { afrCruise: 14.9, afrWot: 13.0, ignTrim: +1, fuelTrim: -1, revLimit: 11000, tempProtect: 0.4 },
-    },
-    {
-      id: "wet",
-      name: "Wet / Low traction",
-      intent: "wet",
-      summary: "Softer torque delivery, tighter slip filtering, conservative timing.",
-      targets: { afrCruise: 14.7, afrWot: 12.7, ignTrim: -1, fuelTrim: +1, revLimit: 10200, tempProtect: 0.7 },
-    },
-    {
-      id: "hot",
-      name: "Hot weather",
-      intent: "hot",
-      summary: "IAT/ECT-aware protection; richer under high temps.",
-      targets: { afrCruise: 14.6, afrWot: 12.5, ignTrim: -1, fuelTrim: +2, revLimit: 10200, tempProtect: 0.9 },
-    },
-    {
-      id: "cold",
-      name: "Cold weather",
-      intent: "cold",
-      summary: "Sharper response with sensible warm-up and transient smoothing.",
-      targets: { afrCruise: 14.8, afrWot: 12.9, ignTrim: 0, fuelTrim: 0, revLimit: 10500, tempProtect: 0.6 },
-    },
+    { id: "reliability", name: "Reliability / Daily", intent: "reliability", summary: "Conservative ignition, richer WOT targets, stronger temp protection.", targets: { afrCruise: 14.5, afrWot: 12.4, ignTrim: -1, fuelTrim: 2, revLimit: 9800, tempProtect: 1 } },
+    { id: "balanced", name: "Balanced", intent: "balanced", summary: "Smooth drivability, moderate WOT enrichment.", targets: { afrCruise: 14.7, afrWot: 12.8, ignTrim: 0, fuelTrim: 0, revLimit: 10200, tempProtect: 0.6 } },
+    { id: "performance", name: "Performance (track)", intent: "performance", summary: "Sharper response, higher limits; requires good fuel + cooling.", targets: { afrCruise: 14.9, afrWot: 13.0, ignTrim: 1, fuelTrim: -1, revLimit: 11000, tempProtect: 0.4 } },
+    { id: "wet", name: "Wet / Low traction", intent: "wet", summary: "Softer torque delivery, tighter slip filtering.", targets: { afrCruise: 14.7, afrWot: 12.7, ignTrim: -1, fuelTrim: 1, revLimit: 10200, tempProtect: 0.7 } },
+    { id: "hot", name: "Hot weather", intent: "hot", summary: "IAT/ECT-aware protection; richer under high temps.", targets: { afrCruise: 14.6, afrWot: 12.5, ignTrim: -1, fuelTrim: 2, revLimit: 10200, tempProtect: 0.9 } },
+    { id: "cold", name: "Cold weather", intent: "cold", summary: "Sharper response with sensible warm-up smoothing.", targets: { afrCruise: 14.8, afrWot: 12.9, ignTrim: 0, fuelTrim: 0, revLimit: 10500, tempProtect: 0.6 } },
   ];
 }
 
@@ -320,109 +182,44 @@ function SeverityBadge({ s }: { s: Issue["severity"] }) {
     warn: { label: "Watch", cls: "bg-[hsl(var(--chart-4)/0.14)] text-[hsl(var(--chart-4))] border border-[hsl(var(--chart-4)/0.28)]" },
     critical: { label: "Critical", cls: "bg-[hsl(var(--destructive)/0.16)] text-[hsl(var(--destructive-foreground))] border border-[hsl(var(--destructive)/0.35)]" },
   } as const;
-
   return (
-    <span
-      data-testid={`badge-severity-${s}`}
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${map[s].cls}`}
-    >
+    <span data-testid={`badge-severity-${s}`} className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${map[s].cls}`}>
       {s === "critical" ? <AlertTriangle className="h-3.5 w-3.5" /> : s === "warn" ? <Info className="h-3.5 w-3.5" /> : <BadgeCheck className="h-3.5 w-3.5" />}
       {map[s].label}
     </span>
   );
 }
 
-function Header({ connected, streaming, onToggleStream }: { connected: boolean; streaming: boolean; onToggleStream: () => void }) {
-  return (
-    <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
-      <div>
-        <div className="inline-flex items-center gap-2 rounded-full border border-card-border bg-[hsl(var(--card)/0.55)] px-3 py-1 text-xs text-[hsl(var(--muted-foreground))]">
-          <span className="inline-flex h-2 w-2 rounded-full bg-[hsl(var(--primary))]" />
-          Prototype: telemetry + analysis + tune planner
-        </div>
-        <h1 className="mt-3 font-display text-3xl tracking-tight md:text-4xl">
-          <span className="text-gradient">ARacer Tune Lab</span>
-        </h1>
-        <p className="mt-2 max-w-2xl text-sm text-[hsl(var(--muted-foreground))]">
-          Front-end prototype for reviewing ECU-style live data streams, generating risk-aware insights, and drafting tune changes with a built-in failsafe workflow.
-        </p>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <Badge
-          data-testid="status-connection"
-          className={`border border-card-border ${connected ? "bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" : "bg-[hsl(var(--destructive)/0.16)] text-[hsl(var(--destructive-foreground))]"}`}
-        >
-          <Signal className="mr-1.5 h-3.5 w-3.5" />
-          {connected ? "Device linked (simulated)" : "Disconnected"}
-        </Badge>
-
-        <Button
-          data-testid="button-toggle-stream"
-          onClick={onToggleStream}
-          className="ring-glow"
-        >
-          {streaming ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Play className="mr-2 h-4 w-4" />}
-          {streaming ? "Streaming" : "Start stream"}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
 function Kpi({ label, value, unit, icon }: { label: string; value: string; unit?: string; icon: React.ReactNode }) {
+  const tid = label.toLowerCase().replaceAll(" ", "-");
   return (
     <div className="glass rounded-xl p-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-kpi-label-${label.toLowerCase().replaceAll(" ", "-")}`}>
-            {label}
-          </div>
+          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-kpi-label-${tid}`}>{label}</div>
           <div className="mt-2 flex items-end gap-2">
-            <div className="font-display text-2xl tracking-tight" data-testid={`text-kpi-value-${label.toLowerCase().replaceAll(" ", "-")}`}>
-              {value}
-            </div>
-            {unit ? (
-              <div className="pb-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-kpi-unit-${label.toLowerCase().replaceAll(" ", "-")}`}>
-                {unit}
-              </div>
-            ) : null}
+            <div className="font-display text-2xl tracking-tight" data-testid={`text-kpi-value-${tid}`}>{value}</div>
+            {unit && <div className="pb-1 text-xs text-[hsl(var(--muted-foreground))]">{unit}</div>}
           </div>
         </div>
-        <div className="rounded-lg border border-card-border bg-[hsl(var(--card)/0.35)] p-2 text-[hsl(var(--primary))]">
-          {icon}
-        </div>
+        <div className="rounded-lg border border-card-border bg-[hsl(var(--card)/0.35)] p-2 text-[hsl(var(--primary))]">{icon}</div>
       </div>
     </div>
   );
 }
 
-function ChartCard({
-  title,
-  subtitle,
-  series,
-  dataKey,
-  color,
-  yDomain,
-}: {
-  title: string;
-  subtitle: string;
-  series: TelemetryPoint[];
-  dataKey: keyof TelemetryPoint;
-  color: string;
-  yDomain?: [number, number];
-}) {
+function ChartCard({ title, subtitle, series, dataKey, color, yDomain }: { title: string; subtitle: string; series: TelemetryPoint[]; dataKey: keyof TelemetryPoint; color: string; yDomain?: [number, number] }) {
   const data = useMemo(() => series.map((p) => ({ ...p, time: p.t })), [series]);
-
+  const tid = title.toLowerCase().replaceAll(" ", "-");
   return (
     <Card className="glass overflow-hidden rounded-2xl">
       <div className="border-b border-card-border px-4 py-3">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <div className="font-display text-sm" data-testid={`text-chart-title-${title.toLowerCase().replaceAll(" ", "-")}`}>{title}</div>
-            <div className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-chart-subtitle-${title.toLowerCase().replaceAll(" ", "-")}`}>{subtitle}</div>
+            <div className="font-display text-sm" data-testid={`text-chart-title-${tid}`}>{title}</div>
+            <div className="mt-0.5 text-xs text-[hsl(var(--muted-foreground))]">{subtitle}</div>
           </div>
-          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-chart-window-${title.toLowerCase().replaceAll(" ", "-")}`}>last {series.length}s</div>
+          <div className="text-xs text-[hsl(var(--muted-foreground))]">last {series.length}s</div>
         </div>
       </div>
       <div className="h-[220px] px-2 py-3">
@@ -436,24 +233,8 @@ function ChartCard({
             </defs>
             <CartesianGrid stroke="hsl(var(--border)/0.35)" vertical={false} />
             <XAxis dataKey="time" tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 10 }} axisLine={false} tickLine={false} />
-            <YAxis
-              domain={yDomain}
-              tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 10 }}
-              axisLine={false}
-              tickLine={false}
-              width={36}
-            />
-            <RechartsTooltip
-              contentStyle={{
-                background: "hsl(220 30% 10% / 0.85)",
-                border: "1px solid hsl(220 16% 22% / 0.9)",
-                borderRadius: 12,
-                boxShadow: "0 18px 40px -30px rgba(0,0,0,.9)",
-                color: "hsl(210 25% 92%)",
-              }}
-              labelStyle={{ color: "hsl(215 12% 70%)" }}
-              formatter={(v: any) => [typeof v === "number" ? fmt(v, 2) : v, String(dataKey).toUpperCase()]}
-            />
+            <YAxis domain={yDomain} tick={{ fill: "hsl(var(--muted-foreground))", fontSize: 10 }} axisLine={false} tickLine={false} width={36} />
+            <RechartsTooltip contentStyle={{ background: "hsl(220 30% 10% / 0.85)", border: "1px solid hsl(220 16% 22% / 0.9)", borderRadius: 12, boxShadow: "0 18px 40px -30px rgba(0,0,0,.9)", color: "hsl(210 25% 92%)" }} labelStyle={{ color: "hsl(215 12% 70%)" }} formatter={(v: any) => [typeof v === "number" ? fmt(v, 2) : v, String(dataKey).toUpperCase()]} />
             <Area type="monotone" dataKey={String(dataKey)} stroke={color} strokeWidth={2} fill={`url(#grad-${String(dataKey)})`} />
           </AreaChart>
         </ResponsiveContainer>
@@ -473,23 +254,12 @@ function IssueList({ issues, onApplyAction }: { issues: Issue[]; onApplyAction: 
                 <SeverityBadge s={it.severity} />
                 <div className="font-display text-sm" data-testid={`text-issue-title-${it.id}`}>{it.title}</div>
               </div>
-              <div className="mt-2 text-sm text-[hsl(var(--muted-foreground))]" data-testid={`text-issue-detail-${it.id}`}>{it.detail}</div>
-              <div className="mt-2 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-issue-evidence-${it.id}`}>
-                {it.evidence}
-              </div>
-              <div className="mt-3 text-sm" data-testid={`text-issue-action-${it.id}`}>
-                <span className="text-[hsl(var(--muted-foreground))]">Suggested: </span>
-                {it.suggestedAction}
-              </div>
+              <div className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">{it.detail}</div>
+              <div className="mt-2 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]">{it.evidence}</div>
+              <div className="mt-3 text-sm"><span className="text-[hsl(var(--muted-foreground))]">Suggested: </span>{it.suggestedAction}</div>
             </div>
-            <Button
-              data-testid={`button-apply-issue-${it.id}`}
-              variant="secondary"
-              onClick={() => onApplyAction(it)}
-              className="shrink-0"
-            >
-              <Sparkles className="mr-2 h-4 w-4" />
-              Apply
+            <Button data-testid={`button-apply-issue-${it.id}`} variant="secondary" onClick={() => onApplyAction(it)} className="shrink-0">
+              <Sparkles className="mr-2 h-4 w-4" />Apply
             </Button>
           </div>
         </div>
@@ -498,23 +268,116 @@ function IssueList({ issues, onApplyAction }: { issues: Issue[]; onApplyAction: 
   );
 }
 
-function ConnectionSettings({
-  btEnabled,
-  setBtEnabled,
-  wifiEnabled,
-  setWifiEnabled,
-  uuid,
-  setUuid,
-  onConnect,
+function TuneSlider({ label, value, min, max, step, onChange, unit, testId }: { label: string; value: number; min: number; max: number; step: number; onChange: (v: number) => void; unit?: string; testId: string }) {
+  return (
+    <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-${testId}-label`}>{label}</div>
+          <div className="mt-1 font-display text-sm" data-testid={`text-${testId}-value`}>{fmt(value, step < 1 ? 2 : 0)}{unit ? ` ${unit}` : ""}</div>
+        </div>
+        <Tooltip><TooltipTrigger asChild><button type="button" className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-[hsl(var(--card)/0.35)] text-[hsl(var(--muted-foreground))] transition hover:text-foreground hover:bg-[hsl(var(--card)/0.55)]" data-testid={`button-${testId}-info`}><Info className="h-4 w-4" /></button></TooltipTrigger><TooltipContent><div className="max-w-[240px] text-xs">Staged setting. Maps to a table/cell region — must be validated before flashing.</div></TooltipContent></Tooltip>
+      </div>
+      <div className="mt-3"><Slider data-testid={`slider-${testId}`} value={[value]} min={min} max={max} step={step} onValueChange={(v) => onChange(v[0] ?? value)} /></div>
+    </div>
+  );
+}
+
+function EcuInfoPanel({ profile }: { profile: EcuProfile }) {
+  const rows = [
+    { k: "Vehicle", v: profile.vehicleModel },
+    { k: "Table ID", v: profile.tableId },
+    { k: "V.S.C.A", v: profile.vsca },
+    { k: "ECU Name", v: profile.ecuName },
+    { k: "Serial Number", v: profile.serialNumber },
+    { k: "Func. Code", v: profile.funcCode },
+    { k: "Upgrade Code", v: profile.upgradeCode },
+    { k: "Original Func.", v: profile.originalFunc },
+    { k: "Hardware ID", v: profile.hardwareId },
+    { k: "Wi-Fi Firmware", v: profile.wifiFirmwareVersion },
+    { k: "Software Ver", v: profile.softwareVersion },
+    { k: "Control File", v: profile.controlFileVersion },
+  ].filter((r) => r.v);
+
+  return (
+    <Card className="glass rounded-2xl p-4">
+      <div className="flex items-center gap-2 mb-3">
+        <Cpu className="h-4 w-4 text-[hsl(var(--primary))]" />
+        <div className="font-display text-sm" data-testid="text-ecu-info-title">ECU Profile</div>
+      </div>
+      <div className="space-y-1.5">
+        {rows.map((r) => (
+          <div key={r.k} className="flex items-center justify-between rounded-lg border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-ecu-${r.k.toLowerCase().replaceAll(" ", "-").replaceAll(".", "")}`}>
+            <span className="text-[hsl(var(--muted-foreground))]">{r.k}</span>
+            <span className="font-mono text-xs text-foreground">{r.v}</span>
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function MaintenancePanel({ logs, onComplete }: { logs: MaintenanceLog[]; onComplete: (id: number) => void }) {
+  const priorityColor = (p: string) => {
+    if (p === "high") return "text-[hsl(var(--chart-4))]";
+    if (p === "critical") return "text-[hsl(var(--destructive))]";
+    return "text-[hsl(var(--muted-foreground))]";
+  };
+
+  return (
+    <Card className="glass rounded-2xl p-4">
+      <div className="flex items-center gap-2 mb-3">
+        <Wrench className="h-4 w-4 text-[hsl(var(--primary))]" />
+        <div className="font-display text-sm" data-testid="text-maintenance-title">Maintenance & Performance</div>
+      </div>
+
+      <div className="space-y-2">
+        {logs.map((m) => (
+          <div key={m.id} className="flex items-start gap-3 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid={`row-maintenance-${m.id}`}>
+            <div className="flex-1">
+              <div className="flex items-center gap-2">
+                <span className={`text-xs font-medium ${priorityColor(m.priority)}`}>{m.priority.toUpperCase()}</span>
+                <span className="font-display text-sm">{m.title}</span>
+                {m.status === "completed" && <Check className="h-3.5 w-3.5 text-[hsl(var(--chart-3))]" />}
+              </div>
+              {m.description && <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">{m.description}</div>}
+              <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Category: {m.category}</div>
+            </div>
+            {m.status !== "completed" && (
+              <Button data-testid={`button-complete-maintenance-${m.id}`} variant="secondary" size="sm" onClick={() => onComplete(m.id)}>
+                <Check className="mr-1 h-3.5 w-3.5" />Done
+              </Button>
+            )}
+          </div>
+        ))}
+        {logs.length === 0 && <div className="py-6 text-center text-sm text-[hsl(var(--muted-foreground))]">No maintenance items yet.</div>}
+      </div>
+    </Card>
+  );
+}
+
+function DevicePanel({
+  connections,
+  btStatus,
+  wsStatus,
+  onBtConnect,
+  onBtDisconnect,
+  onWsConnect,
+  onWsDisconnect,
+  btDeviceName,
 }: {
-  btEnabled: boolean;
-  setBtEnabled: (v: boolean) => void;
-  wifiEnabled: boolean;
-  setWifiEnabled: (v: boolean) => void;
-  uuid: string;
-  setUuid: (v: string) => void;
-  onConnect: () => void;
+  connections: DeviceConnection[];
+  btStatus: BtStatus;
+  wsStatus: WsStatus;
+  onBtConnect: () => void;
+  onBtDisconnect: () => void;
+  onWsConnect: () => void;
+  onWsDisconnect: () => void;
+  btDeviceName: string | null;
 }) {
+  const btConn = connections.find((c) => c.type === "bluetooth");
+  const wifiConn = connections.find((c) => c.type === "wifi");
+
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <Card className="glass rounded-2xl p-4">
@@ -522,39 +385,39 @@ function ConnectionSettings({
           <div>
             <div className="flex items-center gap-2">
               <Bluetooth className="h-4 w-4 text-[hsl(var(--primary))]" />
-              <div className="font-display text-sm" data-testid="text-settings-bt-title">Bluetooth link</div>
+              <div className="font-display text-sm" data-testid="text-bt-title">Bluetooth (Web BLE)</div>
             </div>
-            <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-settings-bt-subtitle">
-              Prototype-only UI. Real ECU / iOS app connectivity requires a backend + native bridge.
+            <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+              {isBtAvailable()
+                ? "Web Bluetooth available. Tap scan to pair with your ARacer ECU."
+                : "Web Bluetooth not supported in this browser. Use Chrome on desktop or Android."}
             </div>
           </div>
-          <Switch
-            data-testid="switch-bluetooth"
-            checked={btEnabled}
-            onCheckedChange={(v) => setBtEnabled(Boolean(v))}
-          />
+          <Badge className={`border border-card-border ${btStatus === "connected" ? "bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" : "bg-secondary"}`} data-testid="badge-bt-status">
+            {btStatus}
+          </Badge>
         </div>
 
-        <div className="mt-4 space-y-3">
-          <div>
-            <div className="mb-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-bt-uuid-label">Service UUID</div>
-            <Input
-              data-testid="input-bt-uuid"
-              value={uuid}
-              onChange={(e) => setUuid(e.target.value)}
-              placeholder="e.g. 0000fff0-0000-1000-8000-00805f9b34fb"
-            />
-          </div>
+        <div className="mt-3 space-y-2">
+          {btConn && (
+            <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3 text-xs text-[hsl(var(--muted-foreground))]">
+              <div>UUID: <span className="font-mono text-foreground">{btConn.serviceUuid || "—"}</span></div>
+              <div>Device: <span className="text-foreground">{btDeviceName || btConn.deviceName || "—"}</span></div>
+            </div>
+          )}
 
-          <Button
-            data-testid="button-connect-bluetooth"
-            onClick={onConnect}
-            disabled={!btEnabled}
-            variant="secondary"
-          >
-            <Signal className="mr-2 h-4 w-4" />
-            Scan & connect
-          </Button>
+          <div className="flex gap-2">
+            {btStatus !== "connected" ? (
+              <Button data-testid="button-bt-scan" onClick={onBtConnect} disabled={!isBtAvailable() || btStatus === "scanning"} variant="secondary">
+                {btStatus === "scanning" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <BluetoothSearching className="mr-2 h-4 w-4" />}
+                Scan & pair
+              </Button>
+            ) : (
+              <Button data-testid="button-bt-disconnect" onClick={onBtDisconnect} variant="secondary">
+                <Square className="mr-2 h-4 w-4" />Disconnect
+              </Button>
+            )}
+          </div>
         </div>
       </Card>
 
@@ -563,131 +426,36 @@ function ConnectionSettings({
           <div>
             <div className="flex items-center gap-2">
               <Wifi className="h-4 w-4 text-[hsl(var(--primary))]" />
-              <div className="font-display text-sm" data-testid="text-settings-wifi-title">Wi-Fi telemetry</div>
+              <div className="font-display text-sm" data-testid="text-wifi-title">Wi-Fi (WebSocket)</div>
             </div>
-            <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-settings-wifi-subtitle">
-              Prototype UI for discovery + pairing. Real-time streaming would be implemented via device APIs.
-            </div>
-          </div>
-          <Switch
-            data-testid="switch-wifi"
-            checked={wifiEnabled}
-            onCheckedChange={(v) => setWifiEnabled(Boolean(v))}
-          />
-        </div>
-
-        <div className="mt-4 grid gap-3">
-          <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
-            <div className="flex items-center justify-between">
-              <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-wifi-discovery">Discovery</div>
-              <Badge className="border border-card-border bg-secondary" data-testid="badge-wifi-status">
-                {wifiEnabled ? "Ready" : "Disabled"}
-              </Badge>
-            </div>
-            <div className="mt-2 text-sm" data-testid="text-wifi-hint">Set a local IP/port in a full build (not enabled in this mockup).</div>
-          </div>
-
-          <Button data-testid="button-connect-wifi" onClick={onConnect} disabled={!wifiEnabled} variant="secondary">
-            <Signal className="mr-2 h-4 w-4" />
-            Connect
-          </Button>
-        </div>
-      </Card>
-    </div>
-  );
-}
-
-function FailsafePanel({
-  autoBackup,
-  setAutoBackup,
-  lastBackupAt,
-  onBackupNow,
-  onRestore,
-  onExport,
-  onImport,
-}: {
-  autoBackup: boolean;
-  setAutoBackup: (v: boolean) => void;
-  lastBackupAt: string | null;
-  onBackupNow: () => void;
-  onRestore: () => void;
-  onExport: () => void;
-  onImport: () => void;
-}) {
-  return (
-    <div className="grid gap-4 lg:grid-cols-3">
-      <Card className="glass rounded-2xl p-4 lg:col-span-2">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <Shield className="h-4 w-4 text-[hsl(var(--primary))]" />
-              <div className="font-display text-sm" data-testid="text-failsafe-title">Failsafe & recovery</div>
-            </div>
-            <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-failsafe-subtitle">
-              Draft changes are staged and backed up before "apply" actions.
+            <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">
+              Real-time telemetry relay via WebSocket. Connect to receive/broadcast frames.
             </div>
           </div>
-          <Switch data-testid="switch-auto-backup" checked={autoBackup} onCheckedChange={(v) => setAutoBackup(Boolean(v))} />
-        </div>
-
-        <div className="mt-4 grid gap-3 md:grid-cols-2">
-          <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
-            <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-backup-last-label">Last backup</div>
-            <div className="mt-1 font-display text-sm" data-testid="text-backup-last-value">{lastBackupAt ?? "—"}</div>
-          </div>
-          <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
-            <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-backup-scope">Scope</div>
-            <div className="mt-1 text-sm" data-testid="text-backup-scope-value">Fuel/ignition trims, limits, protections, notes</div>
-          </div>
-        </div>
-
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Button data-testid="button-backup-now" onClick={onBackupNow} variant="secondary">
-            <Save className="mr-2 h-4 w-4" />
-            Backup now
-          </Button>
-          <Button data-testid="button-restore-backup" onClick={onRestore} variant="secondary">
-            <RefreshCcw className="mr-2 h-4 w-4" />
-            Restore
-          </Button>
-          <Button data-testid="button-export-profile" onClick={onExport} variant="secondary">
-            <Download className="mr-2 h-4 w-4" />
-            Export
-          </Button>
-          <Button data-testid="button-import-profile" onClick={onImport} variant="secondary">
-            <Upload className="mr-2 h-4 w-4" />
-            Import
-          </Button>
-        </div>
-      </Card>
-
-      <Card className="glass rounded-2xl p-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <HardDrive className="h-4 w-4 text-[hsl(var(--primary))]" />
-            <div className="font-display text-sm" data-testid="text-safety-status-title">Safety status</div>
-          </div>
-          <Badge className="border border-card-border bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" data-testid="badge-safety-status">
-            Armed
+          <Badge className={`border border-card-border ${wsStatus === "connected" ? "bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" : "bg-secondary"}`} data-testid="badge-ws-status">
+            {wsStatus}
           </Badge>
         </div>
 
-        <div className="mt-3 space-y-2 text-sm text-[hsl(var(--muted-foreground))]">
-          <div className="flex items-center justify-between" data-testid="row-safety-item-temp">
-            <span>Temp protection</span>
-            <span className="text-foreground">Enabled</span>
-          </div>
-          <div className="flex items-center justify-between" data-testid="row-safety-item-lean">
-            <span>Lean guard</span>
-            <span className="text-foreground">Enabled</span>
-          </div>
-          <div className="flex items-center justify-between" data-testid="row-safety-item-voltage">
-            <span>Voltage compensation</span>
-            <span className="text-foreground">Enabled</span>
-          </div>
-          <Separator />
-          <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3 text-xs" data-testid="text-safety-note">
-            This is a UI prototype. Applying changes to an ECU must be validated against manufacturer docs and performed by a qualified tuner.
+        <div className="mt-3 space-y-2">
+          {wifiConn && (
+            <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3 text-xs text-[hsl(var(--muted-foreground))]">
+              <div>Target: <span className="font-mono text-foreground">{wifiConn.ipAddress || "—"}:{wifiConn.port || "—"}</span></div>
+              <div>Device: <span className="text-foreground">{wifiConn.deviceName || "—"}</span></div>
+            </div>
+          )}
+
+          <div className="flex gap-2">
+            {wsStatus !== "connected" ? (
+              <Button data-testid="button-ws-connect" onClick={onWsConnect} variant="secondary" disabled={wsStatus === "connecting"}>
+                {wsStatus === "connecting" ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Signal className="mr-2 h-4 w-4" />}
+                Connect
+              </Button>
+            ) : (
+              <Button data-testid="button-ws-disconnect" onClick={onWsDisconnect} variant="secondary">
+                <WifiOff className="mr-2 h-4 w-4" />Disconnect
+              </Button>
+            )}
           </div>
         </div>
       </Card>
@@ -696,20 +464,36 @@ function FailsafePanel({
 }
 
 export default function TuneLab() {
-  const [connected, setConnected] = useState(true);
+  const seed = useSeed();
+  const { data: profiles, isLoading: profilesLoading } = useProfiles();
+  const profile = profiles?.[0] ?? null;
+  const profileId = profile?.id ?? null;
+  const { data: sessions } = useTuneSessions(profileId);
+  const { data: backupsData } = useBackups(profileId);
+  const { data: maintenanceData } = useMaintenanceLogs(profileId);
+  const { data: connectionsData } = useDeviceConnections();
+  const { data: metricsData } = usePerformanceMetrics(profileId);
+  const createSession = useCreateSession();
+  const updateSession = useUpdateSession();
+  const createBackup = useCreateBackup();
+  const updateMaintenance = useUpdateMaintenanceLog();
+  const updateConnection = useUpdateDeviceConnection();
+  const createTelemetryLog = useCreateTelemetryLog();
+  const createMetric = useCreatePerformanceMetric();
+
+  useEffect(() => {
+    if (!profilesLoading && (!profiles || profiles.length === 0)) {
+      seed.mutate();
+    }
+  }, [profilesLoading, profiles]);
+
   const [streaming, setStreaming] = useState(false);
   const [series, setSeries] = useState<TelemetryPoint[]>(() => buildInitialSeries());
-
-  const [profileName, setProfileName] = useState("ARacer MiniX — Baseline");
   const [autoBackup, setAutoBackup] = useState(true);
-  const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
-
-  const [btEnabled, setBtEnabled] = useState(true);
-  const [wifiEnabled, setWifiEnabled] = useState(false);
-  const [uuid, setUuid] = useState("0000fff0-0000-1000-8000-00805f9b34fb");
 
   const presets = useMemo(() => makePresets(), []);
-  const [selectedPresetId, setSelectedPresetId] = useState(presets[1]?.id ?? "balanced");
+  const [selectedPresetId, setSelectedPresetId] = useState("balanced");
+  const preset = useMemo(() => presets.find((p) => p.id === selectedPresetId) ?? presets[1], [presets, selectedPresetId]);
 
   const [afrCruise, setAfrCruise] = useState(14.7);
   const [afrWot, setAfrWot] = useState(12.8);
@@ -717,25 +501,17 @@ export default function TuneLab() {
   const [fuelTrim, setFuelTrim] = useState(0);
   const [revLimit, setRevLimit] = useState(10200);
   const [tempProtect, setTempProtect] = useState(0.6);
+  const [sessionNotes, setSessionNotes] = useState<string[]>(["Baseline imported (simulated).", "Warm-up: verify ECT sensor calibration."]);
 
-  const [notes, setNotes] = useState<string[]>([
-    "Baseline imported from last session (simulated).",
-    "Warm-up: verify ECT sensor calibration.",
-  ]);
-
-  const baseBackupRef = useRef<string | null>(null);
+  const [btStatus, setBtStatus] = useState<BtStatus>(() => isBtAvailable() ? "idle" : "unavailable");
+  const [btDeviceName, setBtDeviceName] = useState<string | null>(null);
+  const btDeviceRef = useRef<BtDevice | null>(null);
+  const [wsStatus, setWsStatus] = useState<WsStatus>("disconnected");
+  const wsLinkRef = useRef<WifiLink | null>(null);
 
   const last = series[series.length - 1];
   const issues = useMemo(() => computeIssues(series), [series]);
-
   const chartWindow = useMemo(() => series.slice(-60), [series]);
-
-  const staged = useMemo(
-    () => ({ afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect }),
-    [afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect],
-  );
-
-  const preset = useMemo(() => presets.find((p) => p.id === selectedPresetId) ?? presets[1], [presets, selectedPresetId]);
 
   useEffect(() => {
     if (!preset) return;
@@ -749,173 +525,302 @@ export default function TuneLab() {
 
   useEffect(() => {
     if (!streaming) return;
-
     const rand = seededNoise(Date.now() % 100000);
     const id = window.setInterval(() => {
       setSeries((prev) => {
         const p = prev[prev.length - 1];
         const t = (p?.t ?? 0) + 1;
-
         const accel = clamp((Math.sin(t / 9) + 1) / 2, 0, 1);
         const pulse = Math.sin(t / 5) * 0.45 + Math.sin(t / 17) * 0.25;
-
         const rpm = clamp(p.rpm + pulse * 130 + accel * 240 + (rand() - 0.5) * 70, 1200, 11500);
         const tps = clamp(p.tps + accel * 9 + pulse * 1.4 + (rand() - 0.5) * 1.3, 0, 100);
         const map = clamp(p.map + accel * 18 + pulse * 3.4 + (rand() - 0.5) * 1.8, 20, 105);
-
         const wheelKph = clamp(p.wheelKph + accel * 3.4 + (rand() - 0.5) * 0.9, 0, 170);
-        let gear = p.gear;
-        if (wheelKph < 12) gear = 1;
-        else if (wheelKph < 28) gear = 2;
-        else if (wheelKph < 52) gear = 3;
-        else if (wheelKph < 78) gear = 4;
-        else gear = 5;
-
+        const gear = wheelKph < 12 ? 1 : wheelKph < 28 ? 2 : wheelKph < 52 ? 3 : wheelKph < 78 ? 4 : 5;
         const ect = clamp(p.ect + accel * 0.22 + (rand() - 0.5) * 0.06, 55, 112);
         const iat = clamp(p.iat + accel * 0.25 + (rand() - 0.5) * 0.25, 10, 76);
-
-        const leanUnderLoad = accel > 0.6 ? 0.5 : 0;
-        const afr = clamp(14.7 - accel * 2.05 + pulse * 0.12 + (rand() - 0.5) * 0.08 + leanUnderLoad, 11.0, 16.4);
-
+        const lean = accel > 0.6 ? 0.5 : 0;
+        const afr = clamp(14.7 - accel * 2.05 + pulse * 0.12 + (rand() - 0.5) * 0.08 + lean, 11.0, 16.4);
         const ign = clamp(18 - accel * 6 + pulse * 0.7 + (rand() - 0.5) * 0.35, 4, 36);
         const inj = clamp(3.1 + accel * 3.5 + pulse * 0.2 + (rand() - 0.5) * 0.16, 1.7, 14);
         const vbat = clamp(13.8 + pulse * 0.05 + (rand() - 0.5) * 0.07, 12.1, 14.8);
-
         const slipPct = clamp(p.slipPct + accel * 0.9 + (rand() - 0.5) * 0.45, 0, 16);
-
         const next: TelemetryPoint = { t, rpm, tps, map, iat, ect, afr, ign, inj, vbat, gear, wheelKph, slipPct };
-        const merged = [...prev, next].slice(-260);
-        return merged;
+
+        if (wsLinkRef.current?.ws.readyState === WebSocket.OPEN) {
+          sendWsMessage(wsLinkRef.current, { type: "telemetry_frame", data: next });
+        }
+
+        return [...prev, next].slice(-260);
       });
     }, 1000);
-
     return () => window.clearInterval(id);
   }, [streaming]);
 
-  const onBackupNow = () => {
-    const snapshot = JSON.stringify({ staged, profileName, notes });
-    baseBackupRef.current = snapshot;
-    const now = new Date();
-    setLastBackupAt(now.toLocaleString());
-    toast("Backup created", { description: "Tune profile snapshot saved locally (prototype)." });
+  const onBtConnect = useCallback(async () => {
+    setBtStatus("scanning");
+    try {
+      const btConn = connectionsData?.find((c) => c.type === "bluetooth");
+      const device = await scanAndConnect(
+        btConn?.serviceUuid || undefined,
+        (dv) => {
+          const frame = parseAracerFrame(dv);
+          if (frame) {
+            setSeries((prev) => {
+              const t = (prev[prev.length - 1]?.t ?? 0) + 1;
+              const next: TelemetryPoint = {
+                t,
+                rpm: frame.rpm ?? prev[prev.length - 1].rpm,
+                tps: frame.tps ?? prev[prev.length - 1].tps,
+                map: frame.map ?? prev[prev.length - 1].map,
+                iat: frame.iat ?? prev[prev.length - 1].iat,
+                ect: frame.ect ?? prev[prev.length - 1].ect,
+                afr: frame.afr ?? prev[prev.length - 1].afr,
+                ign: frame.ign ?? prev[prev.length - 1].ign,
+                inj: frame.inj ?? prev[prev.length - 1].inj,
+                vbat: frame.vbat ?? prev[prev.length - 1].vbat,
+                gear: frame.gear ?? prev[prev.length - 1].gear,
+                wheelKph: prev[prev.length - 1].wheelKph,
+                slipPct: prev[prev.length - 1].slipPct,
+              };
+              return [...prev, next].slice(-260);
+            });
+          }
+        },
+      );
+      btDeviceRef.current = device;
+      setBtDeviceName(device.name);
+      setBtStatus("connected");
+      toast("Bluetooth connected", { description: `Paired with ${device.name}` });
+
+      if (btConn) {
+        updateConnection.mutate({ id: btConn.id, status: "connected", deviceName: device.name, deviceId: device.id, lastConnectedAt: new Date() as any });
+      }
+    } catch (err: any) {
+      setBtStatus("error");
+      toast("Bluetooth error", { description: err.message || "Failed to connect" });
+      setTimeout(() => setBtStatus(isBtAvailable() ? "idle" : "unavailable"), 3000);
+    }
+  }, [connectionsData]);
+
+  const onBtDisconnect = useCallback(() => {
+    if (btDeviceRef.current) btDisconnect(btDeviceRef.current);
+    btDeviceRef.current = null;
+    setBtDeviceName(null);
+    setBtStatus(isBtAvailable() ? "idle" : "unavailable");
+    toast("Bluetooth disconnected");
+    const btConn = connectionsData?.find((c) => c.type === "bluetooth");
+    if (btConn) updateConnection.mutate({ id: btConn.id, status: "disconnected" });
+  }, [connectionsData]);
+
+  const onWsConnect = useCallback(() => {
+    if (wsLinkRef.current) wsLinkRef.current.close();
+    const link = connectWs(
+      (msg) => {
+        if (msg.type === "telemetry_frame" && msg.data) {
+          setSeries((prev) => {
+            const t = (prev[prev.length - 1]?.t ?? 0) + 1;
+            return [...prev, { ...msg.data, t }].slice(-260);
+          });
+        }
+      },
+      (status) => setWsStatus(status),
+    );
+    wsLinkRef.current = link;
+    toast("WebSocket connecting");
+    const wifiConn = connectionsData?.find((c) => c.type === "wifi");
+    if (wifiConn) updateConnection.mutate({ id: wifiConn.id, status: "connected", lastConnectedAt: new Date() as any });
+  }, [connectionsData]);
+
+  const onWsDisconnect = useCallback(() => {
+    wsLinkRef.current?.close();
+    wsLinkRef.current = null;
+    setWsStatus("disconnected");
+    toast("WebSocket disconnected");
+    const wifiConn = connectionsData?.find((c) => c.type === "wifi");
+    if (wifiConn) updateConnection.mutate({ id: wifiConn.id, status: "disconnected" });
+  }, [connectionsData]);
+
+  const onToggleStream = () => {
+    setStreaming((s) => {
+      if (!s) toast("Stream started", { description: "Simulated live data feed active. Connect via BLE or WebSocket for real data." });
+      else toast("Stream stopped");
+      return !s;
+    });
   };
 
-  const onRestore = () => {
-    if (!baseBackupRef.current) {
-      toast("No backup yet", { description: "Create a backup before restoring." });
+  const doBackup = useCallback(() => {
+    if (!profileId) return;
+    const snapshot = { afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect, notes: sessionNotes };
+    createBackup.mutate({ profileId, label: `Backup ${new Date().toLocaleString()}`, snapshot });
+    toast("Backup created", { description: "Tune snapshot saved to database." });
+  }, [profileId, afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect, sessionNotes]);
+
+  const onRestore = useCallback(() => {
+    if (!backupsData || backupsData.length === 0) {
+      toast("No backups", { description: "Create a backup first." });
       return;
     }
-    try {
-      const parsed = JSON.parse(baseBackupRef.current) as { staged: any; profileName: string; notes: string[] };
-      setProfileName(parsed.profileName);
-      setNotes(parsed.notes);
-      setAfrCruise(parsed.staged.afrCruise);
-      setAfrWot(parsed.staged.afrWot);
-      setIgnTrim(parsed.staged.ignTrim);
-      setFuelTrim(parsed.staged.fuelTrim);
-      setRevLimit(parsed.staged.revLimit);
-      setTempProtect(parsed.staged.tempProtect);
-      toast("Restored", { description: "Recovered last backup snapshot." });
-    } catch {
-      toast("Restore failed", { description: "Backup format not recognized." });
+    const latest = backupsData[0];
+    const snap = latest.snapshot as any;
+    if (snap) {
+      setAfrCruise(snap.afrCruise ?? 14.7);
+      setAfrWot(snap.afrWot ?? 12.8);
+      setIgnTrim(snap.ignTrim ?? 0);
+      setFuelTrim(snap.fuelTrim ?? 0);
+      setRevLimit(snap.revLimit ?? 10200);
+      setTempProtect(snap.tempProtect ?? 0.6);
+      if (snap.notes) setSessionNotes(snap.notes);
+      toast("Restored", { description: `Recovered backup: ${latest.label}` });
     }
-  };
+  }, [backupsData]);
 
   const onExport = () => {
-    const blob = new Blob([JSON.stringify({ staged, profileName, notes }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ staged: { afrCruise, afrWot, ignTrim, fuelTrim, revLimit, tempProtect }, profileName: profile?.name, notes: sessionNotes, profile }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `tune-profile-${profileName.replaceAll(" ", "-").toLowerCase()}.json`;
+    a.download = `tune-${profile?.name?.replaceAll(" ", "-") ?? "export"}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    toast("Exported", { description: "Downloaded tune profile JSON." });
+    toast("Exported");
   };
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
-
-  const onImport = () => {
-    importInputRef.current?.click();
-  };
-
+  const onImport = () => importInputRef.current?.click();
   const onFilePicked = async (file: File | null) => {
     if (!file) return;
     try {
-      const txt = await file.text();
-      const parsed = JSON.parse(txt) as { staged: any; profileName: string; notes: string[] };
-      setProfileName(parsed.profileName);
-      setNotes(parsed.notes);
-      setAfrCruise(parsed.staged.afrCruise);
-      setAfrWot(parsed.staged.afrWot);
-      setIgnTrim(parsed.staged.ignTrim);
-      setFuelTrim(parsed.staged.fuelTrim);
-      setRevLimit(parsed.staged.revLimit);
-      setTempProtect(parsed.staged.tempProtect);
-      toast("Imported", { description: "Tune profile loaded." });
-    } catch {
-      toast("Import failed", { description: "That file doesn't look like a Tune Lab export." });
-    }
-  };
-
-  const onConnect = () => {
-    toast("Prototype connect", { description: "In a real build, this would trigger a device scan and pairing." });
-    setConnected(true);
-  };
-
-  const onToggleStream = () => {
-    if (!connected) {
-      toast("Not connected", { description: "Connect to a device first." });
-      return;
-    }
-    setStreaming((s) => !s);
-    toast(streaming ? "Stream stopped" : "Stream started", { description: "Simulated live data feed." });
+      const parsed = JSON.parse(await file.text());
+      if (parsed.staged) {
+        setAfrCruise(parsed.staged.afrCruise ?? 14.7);
+        setAfrWot(parsed.staged.afrWot ?? 12.8);
+        setIgnTrim(parsed.staged.ignTrim ?? 0);
+        setFuelTrim(parsed.staged.fuelTrim ?? 0);
+        setRevLimit(parsed.staged.revLimit ?? 10200);
+        setTempProtect(parsed.staged.tempProtect ?? 0.6);
+      }
+      if (parsed.notes) setSessionNotes(parsed.notes);
+      toast("Imported");
+    } catch { toast("Import failed"); }
   };
 
   const applyIssueAction = (issue: Issue) => {
-    if (autoBackup) onBackupNow();
-
-    if (issue.id === "afr-lean-load") {
-      setFuelTrim((v) => clamp(v + 2, -12, 12));
-      setIgnTrim((v) => clamp(v - 1, -6, 6));
-      setNotes((n) => ["Auto-action: Added +2 fuel trim and -1 ignition trim in high load window.", ...n].slice(0, 8));
-    } else if (issue.id === "ect-high" || issue.id === "ect-warm") {
-      setTempProtect((v) => clamp(v + 0.15, 0, 1));
-      setIgnTrim((v) => clamp(v - 1, -6, 6));
-      setNotes((n) => ["Auto-action: Increased temp protection and reduced ignition trim.", ...n].slice(0, 8));
-    } else if (issue.id === "iat-high") {
-      setAfrWot((v) => clamp(v - 0.1, 11.5, 13.6));
-      setIgnTrim((v) => clamp(v - 1, -6, 6));
-      setNotes((n) => ["Auto-action: Slightly richer WOT AFR and reduced ignition trim due to IAT.", ...n].slice(0, 8));
-    } else if (issue.id === "vbat-low") {
-      setNotes((n) => ["Action: Marked voltage warning; verify charging & deadtime compensation.", ...n].slice(0, 8));
-    } else {
-      setNotes((n) => [`Action: Reviewed '${issue.title}'. No parameter changes applied.`, ...n].slice(0, 8));
-    }
-
-    toast("Staged change applied", { description: "Changes were added to the staged tune plan (prototype)." });
+    if (autoBackup) doBackup();
+    if (issue.id === "afr-lean-load") { setFuelTrim((v) => clamp(v + 2, -12, 12)); setIgnTrim((v) => clamp(v - 1, -6, 6)); setSessionNotes((n) => ["Auto: +2 fuel, -1 ign trim (lean load)", ...n].slice(0, 12)); }
+    else if (issue.id === "ect-high" || issue.id === "ect-warm") { setTempProtect((v) => clamp(v + 0.15, 0, 1)); setIgnTrim((v) => clamp(v - 1, -6, 6)); setSessionNotes((n) => ["Auto: temp protect increased, ign reduced", ...n].slice(0, 12)); }
+    else if (issue.id === "iat-high") { setAfrWot((v) => clamp(v - 0.1, 11.5, 13.6)); setIgnTrim((v) => clamp(v - 1, -6, 6)); setSessionNotes((n) => ["Auto: richer WOT AFR, reduced ign (IAT)", ...n].slice(0, 12)); }
+    else { setSessionNotes((n) => [`Reviewed: ${issue.title}`, ...n].slice(0, 12)); }
+    toast("Staged change applied");
   };
 
   const applyPreset = () => {
-    if (autoBackup) onBackupNow();
-    toast("Preset staged", { description: `${preset?.name ?? "Preset"} targets applied.` });
-    setNotes((n) => [`Preset staged: ${preset?.name ?? "—"}`, ...n].slice(0, 8));
+    if (autoBackup) doBackup();
+    setSessionNotes((n) => [`Preset staged: ${preset?.name}`, ...n].slice(0, 12));
+    toast("Preset staged", { description: preset?.name });
   };
 
-  const applyToECU = () => {
-    if (autoBackup) onBackupNow();
-    toast("Prototype apply", {
-      description:
-        "This UI does not flash an ECU. A production build would validate, then write via a secure device bridge and confirm checksums.",
+  const saveSession = () => {
+    if (!profileId) return;
+    if (autoBackup) doBackup();
+    createSession.mutate({
+      profileId,
+      name: `Session ${new Date().toLocaleString()}`,
+      preset: selectedPresetId,
+      afrCruise,
+      afrWot,
+      ignTrim,
+      fuelTrim,
+      revLimit,
+      tempProtect,
+      notes: sessionNotes,
+      status: "staged",
     });
-    setNotes((n) => ["Apply requested (prototype). Awaiting real device writer + verification.", ...n].slice(0, 8));
+
+    if (profileId) {
+      createMetric.mutate({ profileId, metricType: "afr_cruise_target", value: afrCruise, unit: "lambda" });
+      createMetric.mutate({ profileId, metricType: "afr_wot_target", value: afrWot, unit: "lambda" });
+      createMetric.mutate({ profileId, metricType: "rev_limit", value: revLimit, unit: "rpm" });
+    }
+
+    toast("Session saved", { description: "Tune session persisted to database." });
   };
+
+  const saveTelemetrySnapshot = () => {
+    if (!profileId) return;
+    const last30 = series.slice(-30);
+    createTelemetryLog.mutate({
+      profileId,
+      data: last30,
+      pointCount: last30.length,
+      durationSec: last30.length,
+      summary: {
+        avgRpm: last30.reduce((a, p) => a + p.rpm, 0) / last30.length,
+        maxEct: Math.max(...last30.map((p) => p.ect)),
+        avgAfr: last30.reduce((a, p) => a + p.afr, 0) / last30.length,
+      },
+    });
+    toast("Telemetry saved", { description: "Last 30 seconds persisted." });
+  };
+
+  const onCompleteMaintenance = (id: number) => {
+    updateMaintenance.mutate({ id, status: "completed", completedAt: new Date() as any });
+    toast("Marked complete");
+  };
+
+  const connected = btStatus === "connected" || wsStatus === "connected";
+
+  if (profilesLoading || seed.isPending) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-grid">
+        <div className="bg-aurora absolute inset-0 -z-10" />
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="h-8 w-8 animate-spin text-[hsl(var(--primary))]" />
+          <div className="font-display text-sm text-[hsl(var(--muted-foreground))]">Loading ECU profile...</div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-grid">
+      <Toaster position="bottom-right" theme="dark" />
+      <input ref={importInputRef} type="file" accept="application/json" className="hidden" data-testid="input-import-file" onChange={(e) => onFilePicked(e.target.files?.item(0) ?? null)} />
       <div className="bg-aurora">
         <div className="mx-auto max-w-7xl px-4 py-10 md:px-6 md:py-12">
-          <Header connected={connected} streaming={streaming} onToggleStream={onToggleStream} />
+          {/* Header */}
+          <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+            <div>
+              <div className="inline-flex items-center gap-2 rounded-full border border-card-border bg-[hsl(var(--card)/0.55)] px-3 py-1 text-xs text-[hsl(var(--muted-foreground))]">
+                <span className={`inline-flex h-2 w-2 rounded-full ${connected ? "bg-[hsl(var(--chart-3))]" : "bg-[hsl(var(--primary))]"}`} />
+                {connected ? "Connected" : "Simulation mode"}
+              </div>
+              <h1 className="mt-3 font-display text-3xl tracking-tight md:text-4xl">
+                <span className="text-gradient">ARacer Tune Lab</span>
+              </h1>
+              <p className="mt-2 max-w-2xl text-sm text-[hsl(var(--muted-foreground))]">
+                {profile ? `${profile.vehicleModel} — ${profile.ecuName} (${profile.serialNumber})` : "No profile loaded"}
+              </p>
+            </div>
 
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge data-testid="status-bt" className={`border border-card-border ${btStatus === "connected" ? "bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" : "bg-secondary"}`}>
+                <Bluetooth className="mr-1.5 h-3.5 w-3.5" />BT: {btStatus}
+              </Badge>
+              <Badge data-testid="status-ws" className={`border border-card-border ${wsStatus === "connected" ? "bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]" : "bg-secondary"}`}>
+                <Wifi className="mr-1.5 h-3.5 w-3.5" />WS: {wsStatus}
+              </Badge>
+              <Button data-testid="button-toggle-stream" onClick={onToggleStream} className="ring-glow">
+                {streaming ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Play className="mr-2 h-4 w-4" />}
+                {streaming ? "Streaming" : "Start stream"}
+              </Button>
+              <Button data-testid="button-save-telemetry" onClick={saveTelemetrySnapshot} variant="secondary">
+                <Save className="mr-2 h-4 w-4" />Log
+              </Button>
+            </div>
+          </div>
+
+          {/* KPIs */}
           <div className="mt-8 grid gap-3 md:grid-cols-2 lg:grid-cols-4">
             <Kpi label="RPM" value={fmt(last.rpm, 0)} unit="rpm" icon={<Gauge className="h-5 w-5" />} />
             <Kpi label="AFR" value={fmt(last.afr, 2)} unit="λ" icon={<Activity className="h-5 w-5" />} />
@@ -923,400 +828,252 @@ export default function TuneLab() {
             <Kpi label="Speed" value={fmt(last.wheelKph, 0)} unit="km/h" icon={<Car className="h-5 w-5" />} />
           </div>
 
+          {/* Main grid */}
           <div className="mt-6 grid gap-4 lg:grid-cols-3">
-            <div className="lg:col-span-2">
+            <div className="lg:col-span-2 space-y-4">
               <div className="grid gap-4 md:grid-cols-2">
-                <ChartCard
-                  title="RPM"
-                  subtitle="Engine speed"
-                  series={chartWindow}
-                  dataKey="rpm"
-                  color="hsl(195 95% 60%)"
-                  yDomain={[0, 12000]}
-                />
-                <ChartCard
-                  title="AFR"
-                  subtitle="Mixture trend (sim)"
-                  series={chartWindow}
-                  dataKey="afr"
-                  color="hsl(260 85% 68%)"
-                  yDomain={[10.5, 16.8]}
-                />
-                <ChartCard
-                  title="MAP"
-                  subtitle="Manifold pressure"
-                  series={chartWindow}
-                  dataKey="map"
-                  color="hsl(140 75% 52%)"
-                  yDomain={[0, 110]}
-                />
-                <ChartCard
-                  title="Temperatures"
-                  subtitle="IAT & ECT focus"
-                  series={chartWindow}
-                  dataKey="ect"
-                  color="hsl(32 95% 60%)"
-                  yDomain={[40, 120]}
-                />
+                <ChartCard title="RPM" subtitle="Engine speed" series={chartWindow} dataKey="rpm" color="hsl(195 95% 60%)" yDomain={[0, 12000]} />
+                <ChartCard title="AFR" subtitle="Mixture trend" series={chartWindow} dataKey="afr" color="hsl(260 85% 68%)" yDomain={[10.5, 16.8]} />
+                <ChartCard title="MAP" subtitle="Manifold pressure" series={chartWindow} dataKey="map" color="hsl(140 75% 52%)" yDomain={[0, 110]} />
+                <ChartCard title="Temperatures" subtitle="ECT focus" series={chartWindow} dataKey="ect" color="hsl(32 95% 60%)" yDomain={[40, 120]} />
               </div>
 
-              <div className="mt-4 grid gap-4 md:grid-cols-2">
+              {/* ECU modules + info */}
+              <div className="grid gap-4 md:grid-cols-2">
                 <Card className="glass rounded-2xl p-4">
                   <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <Cpu className="h-4 w-4 text-[hsl(var(--primary))]" />
-                        <div className="font-display text-sm" data-testid="text-module-status-title">ECU modules</div>
-                      </div>
-                      <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-module-status-subtitle">
-                        Snapshot comparison: engine, sensors, transmission (prototype)
-                      </div>
+                    <div className="flex items-center gap-2">
+                      <Cpu className="h-4 w-4 text-[hsl(var(--primary))]" />
+                      <div className="font-display text-sm">ECU modules</div>
                     </div>
-                    <Badge className="border border-card-border bg-secondary" data-testid="badge-gear">Gear {last.gear}</Badge>
+                    <Badge className="border border-card-border bg-secondary">Gear {last.gear}</Badge>
                   </div>
-
                   <div className="mt-4 grid gap-2 text-sm">
                     {[
-                      { k: "Engine", v: `Ign ${fmt(last.ign, 1)}° | Inj ${fmt(last.inj, 1)}ms` , icon: <Bolt className="h-4 w-4" /> },
-                      { k: "Sensors", v: `TPS ${fmt(last.tps, 0)}% | VBAT ${fmt(last.vbat, 2)}V` , icon: <Layers className="h-4 w-4" /> },
-                      { k: "Transmission", v: `Wheel ${fmt(last.wheelKph, 0)} km/h | Slip ${fmt(last.slipPct, 1)}%` , icon: <Wrench className="h-4 w-4" /> },
-                    ].map((row) => (
-                      <div
-                        key={row.k}
-                        className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2"
-                        data-testid={`row-module-${row.k.toLowerCase()}`}
-                      >
+                      { k: "Engine", v: `Ign ${fmt(last.ign, 1)}° | Inj ${fmt(last.inj, 1)}ms`, icon: <Bolt className="h-4 w-4" /> },
+                      { k: "Sensors", v: `TPS ${fmt(last.tps, 0)}% | VBAT ${fmt(last.vbat, 2)}V`, icon: <Layers className="h-4 w-4" /> },
+                      { k: "Transmission", v: `Wheel ${fmt(last.wheelKph, 0)} km/h | Slip ${fmt(last.slipPct, 1)}%`, icon: <Wrench className="h-4 w-4" /> },
+                    ].map((r) => (
+                      <div key={r.k} className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2" data-testid={`row-module-${r.k.toLowerCase()}`}>
                         <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]">
-                          <span className="text-[hsl(var(--primary))]">{row.icon}</span>
-                          <span>{row.k}</span>
+                          <span className="text-[hsl(var(--primary))]">{r.icon}</span><span>{r.k}</span>
                         </div>
-                        <div className="text-foreground" data-testid={`text-module-value-${row.k.toLowerCase()}`}>{row.v}</div>
+                        <div className="text-foreground">{r.v}</div>
                       </div>
                     ))}
                   </div>
                 </Card>
 
                 <Card className="glass rounded-2xl p-4">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <MapPin className="h-4 w-4 text-[hsl(var(--primary))]" />
-                        <div className="font-display text-sm" data-testid="text-context-title">Context</div>
-                      </div>
-                      <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-context-subtitle">
-                        Weather & session factors influence safe targets
-                      </div>
-                    </div>
-                    <Badge className="border border-card-border bg-secondary" data-testid="badge-session">Session A</Badge>
+                  <div className="flex items-center gap-2 mb-3">
+                    <MapPin className="h-4 w-4 text-[hsl(var(--primary))]" />
+                    <div className="font-display text-sm">Context</div>
+                    <Badge className="ml-auto border border-card-border bg-secondary">Session</Badge>
                   </div>
-
-                  <div className="mt-4 grid gap-2 text-sm">
-                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2" data-testid="row-context-weather">
-                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]">
-                        <CloudSun className="h-4 w-4 text-[hsl(var(--primary))]" />
-                        Weather
-                      </div>
-                      <div className="text-foreground" data-testid="text-context-weather">Hot / humid</div>
+                  <div className="grid gap-2 text-sm">
+                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2">
+                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]"><CloudSun className="h-4 w-4 text-[hsl(var(--primary))]" />Weather</div>
+                      <div className="text-foreground">Hot / humid</div>
                     </div>
-                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2" data-testid="row-context-fuel">
-                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]">
-                        <FuelIcon />
-                        Fuel
-                      </div>
-                      <div className="text-foreground" data-testid="text-context-fuel">Pump 95 (assumed)</div>
+                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2">
+                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]"><Bolt className="h-4 w-4 text-[hsl(var(--primary))]" />Fuel</div>
+                      <div className="text-foreground">Pump 95</div>
                     </div>
-                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2" data-testid="row-context-goal">
-                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]">
-                        <TargetIcon />
-                        Goal
-                      </div>
-                      <div className="text-foreground" data-testid="text-context-goal">Safe power</div>
-                    </div>
-                    <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-context-note">
-                      In a full build, weather could be pulled from OS/location; here it’s a scenario toggle.
+                    <div className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2">
+                      <div className="flex items-center gap-2 text-[hsl(var(--muted-foreground))]"><Activity className="h-4 w-4 text-[hsl(var(--primary))]" />Goal</div>
+                      <div className="text-foreground">Safe power</div>
                     </div>
                   </div>
                 </Card>
               </div>
+
+              {/* ECU profile info + maintenance */}
+              {profile && <EcuInfoPanel profile={profile} />}
+              {maintenanceData && <MaintenancePanel logs={maintenanceData} onComplete={onCompleteMaintenance} />}
             </div>
 
+            {/* Right panel */}
             <div className="lg:col-span-1">
               <Tabs defaultValue="analysis" className="w-full">
-                <TabsList className="grid w-full grid-cols-3" data-testid="tabs-right">
-                  <TabsTrigger value="analysis" data-testid="tab-analysis">
-                    <Sparkles className="mr-2 h-4 w-4" />
-                    Analysis
-                  </TabsTrigger>
-                  <TabsTrigger value="tune" data-testid="tab-tune">
-                    <Gauge className="mr-2 h-4 w-4" />
-                    Tune
-                  </TabsTrigger>
-                  <TabsTrigger value="safety" data-testid="tab-safety">
-                    <Shield className="mr-2 h-4 w-4" />
-                    Safety
-                  </TabsTrigger>
+                <TabsList className="grid w-full grid-cols-4" data-testid="tabs-right">
+                  <TabsTrigger value="analysis" data-testid="tab-analysis"><Sparkles className="mr-1.5 h-4 w-4" />Analysis</TabsTrigger>
+                  <TabsTrigger value="tune" data-testid="tab-tune"><Gauge className="mr-1.5 h-4 w-4" />Tune</TabsTrigger>
+                  <TabsTrigger value="connect" data-testid="tab-connect"><Signal className="mr-1.5 h-4 w-4" />Connect</TabsTrigger>
+                  <TabsTrigger value="safety" data-testid="tab-safety"><Shield className="mr-1.5 h-4 w-4" />Safety</TabsTrigger>
                 </TabsList>
 
+                {/* Analysis tab */}
                 <TabsContent value="analysis" className="mt-4">
                   <div className="glass rounded-2xl p-4">
                     <div className="flex items-start justify-between gap-3">
                       <div>
-                        <div className="flex items-center gap-2">
-                          <Sparkles className="h-4 w-4 text-[hsl(var(--primary))]" />
-                          <div className="font-display text-sm" data-testid="text-analysis-title">AI insights (prototype)</div>
-                        </div>
-                        <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-analysis-subtitle">
-                          Pattern checks + safe, staged suggestions based on the last 28 seconds
-                        </div>
+                        <div className="flex items-center gap-2"><Sparkles className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">AI insights</div></div>
+                        <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">Pattern checks + staged suggestions from the last 28s window</div>
                       </div>
-                      <Button
-                        data-testid="button-refresh-analysis"
-                        variant="secondary"
-                        onClick={() => toast("Analysis refreshed", { description: "Recomputed from the current window." })}
-                      >
-                        <RefreshCcw className="mr-2 h-4 w-4" />
-                        Refresh
-                      </Button>
                     </div>
                   </div>
-
-                  <div className="mt-3">
-                    <IssueList issues={issues} onApplyAction={applyIssueAction} />
-                  </div>
+                  <div className="mt-3"><IssueList issues={issues} onApplyAction={applyIssueAction} /></div>
                 </TabsContent>
 
+                {/* Tune tab */}
                 <TabsContent value="tune" className="mt-4">
                   <Card className="glass rounded-2xl p-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <Settings className="h-4 w-4 text-[hsl(var(--primary))]" />
-                          <div className="font-display text-sm" data-testid="text-tune-title">Tune planner</div>
-                        </div>
-                        <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-tune-subtitle">
-                          Presets + manual staging. Nothing writes to hardware in this mockup.
-                        </div>
-                      </div>
-                    </div>
+                    <div className="flex items-center gap-2 mb-3"><Settings className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Tune planner</div></div>
 
-                    <div className="mt-4 space-y-3">
+                    <div className="space-y-3">
                       <div>
-                        <div className="mb-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-profile-name-label">Profile name</div>
-                        <Input data-testid="input-profile-name" value={profileName} onChange={(e) => setProfileName(e.target.value)} />
-                      </div>
-
-                      <div>
-                        <div className="mb-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-preset-label">Preset</div>
+                        <div className="mb-1 text-xs text-[hsl(var(--muted-foreground))]">Preset</div>
                         <div className="flex gap-2">
-                          <Select value={selectedPresetId} onValueChange={(v) => setSelectedPresetId(v)}>
-                            <SelectTrigger data-testid="select-preset" className="flex-1">
-                              <SelectValue placeholder="Select preset" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {presets.map((p) => (
-                                <SelectItem key={p.id} value={p.id} data-testid={`option-preset-${p.id}`}>
-                                  {p.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
+                          <Select value={selectedPresetId} onValueChange={setSelectedPresetId}>
+                            <SelectTrigger data-testid="select-preset" className="flex-1"><SelectValue placeholder="Select preset" /></SelectTrigger>
+                            <SelectContent>{presets.map((p) => (<SelectItem key={p.id} value={p.id} data-testid={`option-preset-${p.id}`}>{p.name}</SelectItem>))}</SelectContent>
                           </Select>
-
-                          <Button data-testid="button-apply-preset" onClick={applyPreset} variant="secondary">
-                            <Sparkles className="mr-2 h-4 w-4" />
-                            Stage
-                          </Button>
+                          <Button data-testid="button-apply-preset" onClick={applyPreset} variant="secondary"><Sparkles className="mr-2 h-4 w-4" />Stage</Button>
                         </div>
-                        <div className="mt-2 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-preset-summary">
-                          {preset?.summary}
-                        </div>
+                        <div className="mt-2 rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-xs text-[hsl(var(--muted-foreground))]">{preset?.summary}</div>
                       </div>
 
-                      <TuneSlider
-                        label="Cruise AFR target"
-                        value={afrCruise}
-                        min={13.8}
-                        max={15.4}
-                        step={0.05}
-                        onChange={setAfrCruise}
-                        testId="afr-cruise"
-                      />
-                      <TuneSlider
-                        label="WOT AFR target"
-                        value={afrWot}
-                        min={11.5}
-                        max={13.6}
-                        step={0.05}
-                        onChange={setAfrWot}
-                        testId="afr-wot"
-                      />
-                      <TuneSlider
-                        label="Ignition trim"
-                        value={ignTrim}
-                        min={-6}
-                        max={6}
-                        step={1}
-                        onChange={setIgnTrim}
-                        testId="ign-trim"
-                        unit="°"
-                      />
-                      <TuneSlider
-                        label="Fuel trim"
-                        value={fuelTrim}
-                        min={-12}
-                        max={12}
-                        step={1}
-                        onChange={setFuelTrim}
-                        testId="fuel-trim"
-                        unit="%"
-                      />
-                      <TuneSlider
-                        label="Rev limit"
-                        value={revLimit}
-                        min={9000}
-                        max={12000}
-                        step={100}
-                        onChange={setRevLimit}
-                        testId="rev-limit"
-                        unit="rpm"
-                      />
-                      <TuneSlider
-                        label="Temp protection strength"
-                        value={tempProtect}
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        onChange={setTempProtect}
-                        testId="temp-protect"
-                      />
+                      <TuneSlider label="Cruise AFR target" value={afrCruise} min={13.8} max={15.4} step={0.05} onChange={setAfrCruise} testId="afr-cruise" />
+                      <TuneSlider label="WOT AFR target" value={afrWot} min={11.5} max={13.6} step={0.05} onChange={setAfrWot} testId="afr-wot" />
+                      <TuneSlider label="Ignition trim" value={ignTrim} min={-6} max={6} step={1} onChange={setIgnTrim} testId="ign-trim" unit="°" />
+                      <TuneSlider label="Fuel trim" value={fuelTrim} min={-12} max={12} step={1} onChange={setFuelTrim} testId="fuel-trim" unit="%" />
+                      <TuneSlider label="Rev limit" value={revLimit} min={9000} max={12000} step={100} onChange={setRevLimit} testId="rev-limit" unit="rpm" />
+                      <TuneSlider label="Temp protection" value={tempProtect} min={0} max={1} step={0.05} onChange={setTempProtect} testId="temp-protect" />
 
                       <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
                         <div className="flex items-center justify-between">
-                          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-staged-title">Staged summary</div>
-                          <Badge className="border border-card-border bg-secondary" data-testid="badge-staged">Staged</Badge>
+                          <div className="text-xs text-[hsl(var(--muted-foreground))]">Staged summary</div>
+                          <Badge className="border border-card-border bg-secondary">Staged</Badge>
                         </div>
                         <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-[hsl(var(--muted-foreground))]">
-                          <div data-testid="text-staged-afr-cruise">Cruise AFR: <span className="text-foreground">{fmt(afrCruise, 2)}</span></div>
-                          <div data-testid="text-staged-afr-wot">WOT AFR: <span className="text-foreground">{fmt(afrWot, 2)}</span></div>
-                          <div data-testid="text-staged-ign">Ign trim: <span className="text-foreground">{ignTrim >= 0 ? `+${ignTrim}` : ignTrim}°</span></div>
-                          <div data-testid="text-staged-fuel">Fuel trim: <span className="text-foreground">{fuelTrim >= 0 ? `+${fuelTrim}` : fuelTrim}%</span></div>
-                          <div data-testid="text-staged-rev">Rev limit: <span className="text-foreground">{revLimit}</span></div>
-                          <div data-testid="text-staged-temp">Temp protect: <span className="text-foreground">{fmt(tempProtect, 2)}</span></div>
+                          <div>Cruise AFR: <span className="text-foreground">{fmt(afrCruise, 2)}</span></div>
+                          <div>WOT AFR: <span className="text-foreground">{fmt(afrWot, 2)}</span></div>
+                          <div>Ign trim: <span className="text-foreground">{ignTrim >= 0 ? `+${ignTrim}` : ignTrim}°</span></div>
+                          <div>Fuel trim: <span className="text-foreground">{fuelTrim >= 0 ? `+${fuelTrim}` : fuelTrim}%</span></div>
+                          <div>Rev limit: <span className="text-foreground">{revLimit}</span></div>
+                          <div>Temp protect: <span className="text-foreground">{fmt(tempProtect, 2)}</span></div>
                         </div>
                       </div>
 
-                      <Button data-testid="button-apply-ecu" onClick={applyToECU} className="w-full ring-glow">
-                        <Cpu className="mr-2 h-4 w-4" />
-                        Apply to ECU (prototype)
+                      <Button data-testid="button-save-session" onClick={saveSession} className="w-full ring-glow">
+                        <Save className="mr-2 h-4 w-4" />Save session to database
                       </Button>
                     </div>
                   </Card>
 
-                  <div className="mt-4">
-                    <ConnectionSettings
-                      btEnabled={btEnabled}
-                      setBtEnabled={setBtEnabled}
-                      wifiEnabled={wifiEnabled}
-                      setWifiEnabled={setWifiEnabled}
-                      uuid={uuid}
-                      setUuid={setUuid}
-                      onConnect={onConnect}
-                    />
-                  </div>
+                  {/* Session history */}
+                  {sessions && sessions.length > 0 && (
+                    <Card className="glass rounded-2xl p-4 mt-4">
+                      <div className="flex items-center gap-2 mb-3"><Clock className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session history</div></div>
+                      <div className="space-y-2">
+                        {sessions.slice(0, 5).map((s) => (
+                          <div key={s.id} className="flex items-center justify-between rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-session-${s.id}`}>
+                            <div>
+                              <div className="text-foreground">{s.name}</div>
+                              <div className="text-xs text-[hsl(var(--muted-foreground))]">Preset: {s.preset ?? "custom"} | AFR WOT: {s.afrWot}</div>
+                            </div>
+                            <Badge className="border border-card-border bg-secondary text-xs">{s.status}</Badge>
+                          </div>
+                        ))}
+                      </div>
+                    </Card>
+                  )}
                 </TabsContent>
 
-                <TabsContent value="safety" className="mt-4">
-                  <FailsafePanel
-                    autoBackup={autoBackup}
-                    setAutoBackup={setAutoBackup}
-                    lastBackupAt={lastBackupAt}
-                    onBackupNow={onBackupNow}
-                    onRestore={onRestore}
-                    onExport={onExport}
-                    onImport={onImport}
+                {/* Connect tab */}
+                <TabsContent value="connect" className="mt-4">
+                  <DevicePanel
+                    connections={connectionsData ?? []}
+                    btStatus={btStatus}
+                    wsStatus={wsStatus}
+                    onBtConnect={onBtConnect}
+                    onBtDisconnect={onBtDisconnect}
+                    onWsConnect={onWsConnect}
+                    onWsDisconnect={onWsDisconnect}
+                    btDeviceName={btDeviceName}
                   />
+                </TabsContent>
 
-                  <div className="mt-4 grid gap-4">
-                    <Card className="glass rounded-2xl p-4">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <Activity className="h-4 w-4 text-[hsl(var(--primary))]" />
-                            <div className="font-display text-sm" data-testid="text-notes-title">Session notes</div>
-                          </div>
-                          <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-notes-subtitle">
-                            Auto-generated tuning notes + your decisions (prototype)
-                          </div>
-                        </div>
+                {/* Safety tab */}
+                <TabsContent value="safety" className="mt-4 space-y-4">
+                  <Card className="glass rounded-2xl p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="flex items-center gap-2"><Shield className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Failsafe & recovery</div></div>
+                        <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]">All changes are staged + backed up before apply actions.</div>
                       </div>
+                      <Switch data-testid="switch-auto-backup" checked={autoBackup} onCheckedChange={(v) => setAutoBackup(Boolean(v))} />
+                    </div>
 
-                      <div className="mt-3 space-y-2">
-                        <AnimatePresence initial={false}>
-                          {notes.map((n, idx) => (
-                            <motion.div
-                              key={`${n}-${idx}`}
-                              initial={{ opacity: 0, y: 6 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              exit={{ opacity: 0, y: -6 }}
-                              transition={{ duration: 0.2 }}
-                              className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm"
-                              data-testid={`text-note-${idx}`}
-                            >
-                              {n}
-                            </motion.div>
-                          ))}
-                        </AnimatePresence>
+                    <div className="mt-4 grid gap-3 md:grid-cols-2">
+                      <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
+                        <div className="text-xs text-[hsl(var(--muted-foreground))]">Total backups</div>
+                        <div className="mt-1 font-display text-sm">{backupsData?.length ?? 0}</div>
+                      </div>
+                      <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
+                        <div className="text-xs text-[hsl(var(--muted-foreground))]">Scope</div>
+                        <div className="mt-1 text-sm">Fuel/ign trims, limits, notes</div>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <Button data-testid="button-backup-now" onClick={doBackup} variant="secondary"><Save className="mr-2 h-4 w-4" />Backup now</Button>
+                      <Button data-testid="button-restore" onClick={onRestore} variant="secondary"><RefreshCcw className="mr-2 h-4 w-4" />Restore</Button>
+                      <Button data-testid="button-export" onClick={onExport} variant="secondary"><Download className="mr-2 h-4 w-4" />Export</Button>
+                      <Button data-testid="button-import" onClick={onImport} variant="secondary"><Upload className="mr-2 h-4 w-4" />Import</Button>
+                    </div>
+                  </Card>
+
+                  <Card className="glass rounded-2xl p-4">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2"><HardDrive className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Safety status</div></div>
+                      <Badge className="border border-card-border bg-[hsl(var(--chart-3)/0.16)] text-[hsl(var(--chart-3))]">Armed</Badge>
+                    </div>
+                    <div className="mt-3 space-y-2 text-sm text-[hsl(var(--muted-foreground))]">
+                      <div className="flex items-center justify-between"><span>Temp protection</span><span className="text-foreground">Enabled</span></div>
+                      <div className="flex items-center justify-between"><span>Lean guard</span><span className="text-foreground">Enabled</span></div>
+                      <div className="flex items-center justify-between"><span>Voltage compensation</span><span className="text-foreground">Enabled</span></div>
+                    </div>
+                  </Card>
+
+                  <Card className="glass rounded-2xl p-4">
+                    <div className="flex items-center gap-2 mb-3"><Activity className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Session notes</div></div>
+                    <div className="space-y-2">
+                      <AnimatePresence initial={false}>
+                        {sessionNotes.map((n, i) => (
+                          <motion.div key={`${n}-${i}`} initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }} transition={{ duration: 0.2 }} className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`text-note-${i}`}>{n}</motion.div>
+                        ))}
+                      </AnimatePresence>
+                    </div>
+                  </Card>
+
+                  {/* Backup history */}
+                  {backupsData && backupsData.length > 0 && (
+                    <Card className="glass rounded-2xl p-4">
+                      <div className="flex items-center gap-2 mb-3"><Clock className="h-4 w-4 text-[hsl(var(--primary))]" /><div className="font-display text-sm">Backup history</div></div>
+                      <div className="space-y-2">
+                        {backupsData.slice(0, 5).map((b) => (
+                          <div key={b.id} className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] px-3 py-2 text-sm" data-testid={`row-backup-${b.id}`}>
+                            <div className="text-foreground">{b.label}</div>
+                            <div className="text-xs text-[hsl(var(--muted-foreground))]">{b.createdAt ? new Date(b.createdAt).toLocaleString() : "—"}</div>
+                          </div>
+                        ))}
                       </div>
                     </Card>
-
-                    <Card className="glass rounded-2xl p-4">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <Sparkles className="h-4 w-4 text-[hsl(var(--primary))]" />
-                            <div className="font-display text-sm" data-testid="text-ml-title">Continuous improvement (prototype)</div>
-                          </div>
-                          <div className="mt-1 text-xs text-[hsl(var(--muted-foreground))]" data-testid="text-ml-subtitle">
-                            A real build would learn from validated logs, not raw guesses.
-                          </div>
-                        </div>
-                        <Badge className="border border-card-border bg-secondary" data-testid="badge-ml-mode">Offline</Badge>
-                      </div>
-                      <div className="mt-3 grid gap-2 text-sm text-[hsl(var(--muted-foreground))]">
-                        <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid="text-ml-point-1">
-                          1) Import logs from X-Tune / ECU reader → normalize sensors & units
-                        </div>
-                        <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid="text-ml-point-2">
-                          2) Run rule checks + statistical drift detection (misfires, lean risk, temp, voltage)
-                        </div>
-                        <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid="text-ml-point-3">
-                          3) Suggest deltas with human review + staged apply + rollback
-                        </div>
-                        <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3" data-testid="text-ml-point-4">
-                          4) Only learn from changes you mark as "validated" (keeps reliability)
-                        </div>
-                      </div>
-                    </Card>
-                  </div>
+                  )}
                 </TabsContent>
               </Tabs>
             </div>
           </div>
 
-          <input
-            ref={importInputRef}
-            type="file"
-            accept="application/json"
-            className="hidden"
-            data-testid="input-import-file"
-            onChange={(e) => onFilePicked(e.target.files?.item(0) ?? null)}
-          />
-
+          {/* Disclaimer */}
           <div className="mt-10 rounded-2xl border border-card-border bg-[hsl(var(--card)/0.35)] p-4 text-xs text-[hsl(var(--muted-foreground))]">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 h-4 w-4 text-[hsl(var(--chart-4))]" />
               <div data-testid="text-disclaimer">
-                This is a front-end prototype. Real ECU flashing, iOS X-Tune ingestion, Bluetooth/Wi-Fi device access, and "AI" model execution require a full-stack + native implementation.
-                Any tuning changes should be reviewed by a qualified professional and verified against manufacturer specifications.
+                Bluetooth connectivity uses the Web Bluetooth API (Chrome/Edge on desktop or Android). iOS Safari does not support Web Bluetooth — for iOS use the X-Tune app.
+                Wi-Fi connectivity uses a WebSocket relay through the server. All tune changes are staged and backed up.
+                Actual ECU flashing requires validation and should be performed by a qualified tuner.
               </div>
             </div>
           </div>
@@ -1324,70 +1081,4 @@ export default function TuneLab() {
       </div>
     </div>
   );
-}
-
-function TuneSlider({
-  label,
-  value,
-  min,
-  max,
-  step,
-  onChange,
-  unit,
-  testId,
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  onChange: (v: number) => void;
-  unit?: string;
-  testId: string;
-}) {
-  return (
-    <div className="rounded-xl border border-card-border bg-[hsl(var(--card)/0.35)] p-3">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <div className="text-xs text-[hsl(var(--muted-foreground))]" data-testid={`text-${testId}-label`}>{label}</div>
-          <div className="mt-1 font-display text-sm" data-testid={`text-${testId}-value`}>
-            {fmt(value, step < 1 ? 2 : 0)}{unit ? ` ${unit}` : ""}
-          </div>
-        </div>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-card-border bg-[hsl(var(--card)/0.35)] text-[hsl(var(--muted-foreground))] transition hover:text-foreground hover:bg-[hsl(var(--card)/0.55)]"
-              data-testid={`button-${testId}-info`}
-            >
-              <Info className="h-4 w-4" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>
-            <div className="max-w-[240px] text-xs">Staged setting. In a real build, this maps to a table/cell region and must be validated.</div>
-          </TooltipContent>
-        </Tooltip>
-      </div>
-
-      <div className="mt-3">
-        <Slider
-          data-testid={`slider-${testId}`}
-          value={[value]}
-          min={min}
-          max={max}
-          step={step}
-          onValueChange={(v) => onChange(v[0] ?? value)}
-        />
-      </div>
-    </div>
-  );
-}
-
-function FuelIcon() {
-  return <Bolt className="h-4 w-4 text-[hsl(var(--primary))]" />;
-}
-
-function TargetIcon() {
-  return <Activity className="h-4 w-4 text-[hsl(var(--primary))]" />;
 }
